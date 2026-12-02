@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { APPLE_MODEL_ID, hasAppleFm } from "../apple.ts";
 import { detectLocalModels, listModels } from "../models.ts";
 
 test("discovers native Ollama and compatible models with per-provider settings", async () => {
@@ -54,6 +55,14 @@ test("discovers native Ollama and compatible models with per-provider settings",
       ["/v1/models", "Bearer local-token"],
       ["/v1/models", null],
     ]);
+    const expectedLocal = [
+      "lab-server/another",
+      "lab-server/owner/model",
+      "lmstudio/another",
+      "lmstudio/owner/model",
+      "ollama/gemma:local",
+    ];
+    if (hasAppleFm()) expectedLocal.unshift(`apple/${APPLE_MODEL_ID}`);
     expect(
       await detectLocalModels({
         ...config,
@@ -62,13 +71,7 @@ test("discovers native Ollama and compatible models with per-provider settings",
           unreachable: { baseURL: new URL("missing", server.url).href },
         },
       }),
-    ).toEqual([
-      "lab-server/another",
-      "lab-server/owner/model",
-      "lmstudio/another",
-      "lmstudio/owner/model",
-      "ollama/gemma:local",
-    ]);
+    ).toEqual(expectedLocal);
   } finally {
     if (localBaseURL === undefined) delete process.env.AI_PIPE_LOCAL_BASE_URL;
     else process.env.AI_PIPE_LOCAL_BASE_URL = localBaseURL;
