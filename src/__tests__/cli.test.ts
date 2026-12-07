@@ -528,6 +528,29 @@ describe("CLI: errors go to stderr", () => {
     );
     expect(stdout).toBe("");
     expect(stderr).toContain("Error:");
+    expect(stderr).toContain('Unknown provider "bad"');
+    expect(exitCode).toBe(1);
+  });
+
+  test("unsupported shell error goes to stderr with clean stdout", async () => {
+    const { stdout, stderr, exitCode } = await runCLI([
+      "--completions",
+      "powershell",
+    ]);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Error:");
+    expect(stderr).toContain('Unknown shell "powershell"');
+    expect(exitCode).toBe(1);
+  });
+
+  test("missing provider env error goes to stderr with clean stdout", async () => {
+    const { stdout, stderr, exitCode } = await runCLI(
+      ["-m", "openai/gpt-4o", "hello"],
+      { env: CLEAN_ENV },
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Error:");
+    expect(stderr).toContain("Missing required environment variable");
     expect(exitCode).toBe(1);
   });
 });
