@@ -12,9 +12,17 @@
 - Provider-specific defaults
 - Better error messages
 - Streaming improvements
+- SDK settings and live model discovery (#118, v1.1.9)
+- Shared Beads issue tracking setup (`f02af66`)
+- Destination generation defaults in chat (#121, v1.1.10)
+- Apple Intelligence and opt-in MCP agent loops (#120, v1.1.11)
 
 ## Backlog 📋
-- (No items currently in backlog)
+- Enforce `bun run lint:check` (Biome) in CI (`.github/workflows/ci.yml`)
+- Decompose `src/index.ts` CLI monolith into focused `src/` modules
+- Standardize error handling (`process.exit(1)` -> typed thrown errors) and add `--verbose` config diagnostics
+- Generate/sync shell completions (`src/completions.ts`) from Citty/Zod CLI metadata
+- Verify and document `v1.1.x` go-live release and distribution checklist
 
 ## Notes
 - Main branch: `main`
