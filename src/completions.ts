@@ -7,6 +7,24 @@ const name = APP.name;
 const funcName = APP.name.replace(/-/g, "_");
 
 /**
+ * Error thrown when shell completions are requested for an unsupported shell.
+ */
+export class UnsupportedShellError extends Error {
+  readonly shell: string;
+
+  constructor(
+    shell: string,
+    supportedShells: readonly string[] = APP.supportedShells,
+  ) {
+    super(
+      `Unknown shell "${shell}". Supported shells: ${supportedShells.join(" ")}. Example: ai-pipe --completions bash`,
+    );
+    this.name = "UnsupportedShellError";
+    this.shell = shell;
+  }
+}
+
+/**
  * Generate shell completion scripts for the specified shell.
  *
  * Outputs a script that can be eval'd in the user's shell profile to enable
@@ -26,10 +44,7 @@ const funcName = APP.name.replace(/-/g, "_");
 export function generateCompletions(shell: string): string {
   const result = ShellSchema.safeParse(shell);
   if (!result.success) {
-    console.error(
-      `Error: Unknown shell "${shell}". Supported shells: ${shells}. Example: ai-pipe --completions bash`,
-    );
-    process.exit(1);
+    throw new UnsupportedShellError(shell, APP.supportedShells);
   }
 
   const generators: Record<Shell, () => string> = {
@@ -179,7 +194,7 @@ _${funcName}() {
     '--agent-steps[Maximum agent model calls]:count:' \\
     '--mcp[Path to MCP server configuration file (JSON)]:file:_files' \\
     '--chain[Path to chain config JSON file]:file:_files' \\
-    '(-v --verbose)'{-v,--verbose}'[Show intermediate chain outputs on stderr]' \\
+    '(-v --verbose)'{-v,--verbose}'[Show config/provider diagnostics and intermediate chain outputs on stderr]' \\
     '(-P --plugins)'{-P,--plugins}'[Path to plugins configuration file (JSON)]:file:_files' \\
     '(-D --diff)'{-D,--diff}'[Compare models (comma-separated)]:models:' \\
     '--no-update-check[Disable update notifications]' \\
@@ -255,7 +270,7 @@ complete -c ${name} -l agent-tools -d 'Authorized MCP tool names' -r
 complete -c ${name} -l agent-steps -d 'Maximum agent model calls' -r
 complete -c ${name} -l mcp -d 'Path to MCP server configuration file (JSON)' -r -F
 complete -c ${name} -l chain -d 'Path to chain config JSON file' -r -F
-complete -c ${name} -s v -l verbose -d 'Show intermediate chain outputs on stderr'
+complete -c ${name} -s v -l verbose -d 'Show config/provider diagnostics and intermediate chain outputs on stderr'
 complete -c ${name} -s P -l plugins -d 'Path to plugins configuration file (JSON)' -r -F
 complete -c ${name} -s D -l diff -d 'Compare models (comma-separated)' -x
 complete -c ${name} -l no-update-check -d 'Disable update notifications'
