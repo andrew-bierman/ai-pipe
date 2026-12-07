@@ -24,6 +24,7 @@ import { startChat } from "./chat.ts";
 import { generateCompletions } from "./completions.ts";
 import {
   type Config,
+  DEFAULT_CONFIG_DIR,
   type GenerationSettings,
   getGenerationSettings,
   getProviderDefaults,
@@ -55,6 +56,9 @@ import { PluginManager } from "./plugins.ts";
 import {
   getModelCacheScope,
   getProviderConfigEnvVar,
+  getProviderEndpoint,
+  PROVIDER_ENV_VARS,
+  PROVIDER_OPTIONAL_ENV_VARS,
   ProviderIdSchema,
   printProviders,
   resolveModel,
@@ -964,6 +968,114 @@ function formatError(err: unknown, modelString?: string): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+export interface VerboseConfigDiagnosticsInput {
+  configDir: string;
+  configLoaded: boolean;
+  apiKeysLoaded: boolean;
+}
+
+/** Format config directory and file-load diagnostics for `--verbose` stderr output. */
+export function formatConfigDiagnostics({
+  configDir,
+  configLoaded,
+  apiKeysLoaded,
+}: VerboseConfigDiagnosticsInput): string {
+  return [
+    `[verbose] Config directory: ${configDir}`,
+    `[verbose] config.json: ${configLoaded ? "loaded" : "defaulted"}`,
+    `[verbose] apiKeys.json: ${apiKeysLoaded ? "loaded" : "defaulted"}`,
+    "",
+  ].join("\n");
+}
+
+export interface VerboseModelDiagnosticsInput {
+  rawModel: string;
+  resolvedModel: string;
+  modelSource: "cli" | "config" | "default" | "diff";
+  aliasExpanded: boolean;
+  config: Config;
+  apiKeyEnvVars: ReadonlySet<string>;
+  env?: Record<string, string | undefined>;
+}
+
+/** Format model, alias, provider, endpoint, and redacted credential diagnostics for `--verbose`. */
+export function formatModelDiagnostics({
+  rawModel,
+  resolvedModel,
+  modelSource,
+  aliasExpanded,
+  config,
+  apiKeyEnvVars,
+  env = process.env,
+}: VerboseModelDiagnosticsInput): string {
+  const { provider, modelId } = parseModelString(resolvedModel);
+  const isCustom = Boolean(
+    config.customProviders && Object.hasOwn(config.customProviders, provider),
+  );
+  const builtIn = ProviderIdSchema.safeParse(provider);
+  const providerType = isCustom
+    ? "custom"
+    : builtIn.success
+      ? "built-in"
+      : "unknown";
+
+  let endpoint: string | undefined;
+  try {
+    endpoint = getProviderEndpoint(provider, config.customProviders)?.endpoint;
+  } catch {
+    const rawBaseURL = isCustom
+      ? config.customProviders?.[provider]?.baseURL
+      : undefined;
+    if (rawBaseURL) {
+      const parsed = URL.parse(rawBaseURL);
+      if (
+        parsed &&
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        !parsed.username &&
+        !parsed.password
+      ) {
+        endpoint = parsed.href.replace(/\/+$/, "");
+      }
+    }
+  }
+
+  const getEnvStatus = (varName: string): string => {
+    if (apiKeyEnvVars.has(varName)) return "set via apiKeys.json";
+    if (env[varName]) return "set via environment";
+    return "missing";
+  };
+
+  let credentials: string[];
+  if (isCustom) {
+    const apiKeyEnv = config.customProviders?.[provider]?.apiKeyEnv;
+    credentials = apiKeyEnv
+      ? [`${apiKeyEnv}: ${getEnvStatus(apiKeyEnv)}`]
+      : ["none required"];
+  } else if (builtIn.success) {
+    const vars = [
+      ...PROVIDER_ENV_VARS[builtIn.data],
+      ...(PROVIDER_OPTIONAL_ENV_VARS[builtIn.data] ?? []),
+    ];
+    credentials =
+      vars.length > 0
+        ? vars.map((v) => `${v}: ${getEnvStatus(v)}`)
+        : ["none required"];
+  } else {
+    credentials = ["unknown provider"];
+  }
+
+  const lines = [
+    `[verbose] Model input: ${rawModel} (source: ${modelSource}, alias expanded: ${aliasExpanded ? "yes" : "no"})`,
+    `[verbose] Resolved model: ${provider}/${modelId}`,
+    `[verbose] Provider: ${provider} (${providerType})`,
+  ];
+  if (endpoint) {
+    lines.push(`[verbose] Endpoint: ${endpoint}`);
+  }
+  lines.push(`[verbose] Credentials: ${credentials.join(", ")}`, "");
+  return lines.join("\n");
+}
+
 async function loadCliConfig(configDir?: string): Promise<Config> {
   try {
     return await loadConfig(configDir);
@@ -1014,8 +1126,13 @@ async function runAction(
   }
 
   if (opts.completions) {
-    process.stdout.write(`${generateCompletions(opts.completions)}\n`);
-    return;
+    try {
+      process.stdout.write(`${generateCompletions(opts.completions)}\n`);
+      return;
+    } catch (err: unknown) {
+      console.error(`Error: ${formatError(err)}`);
+      process.exit(1);
+    }
   }
 
   // List available roles
@@ -1075,9 +1192,11 @@ async function runAction(
     }
   }
 
+  const configDir = opts.config ?? DEFAULT_CONFIG_DIR;
   const config = await loadCliConfig(opts.config);
 
   // Inject config API keys into process.env (env vars take precedence)
+  const apiKeyEnvVars = new Set<string>();
   if (config.apiKeys) {
     for (const [provider, key] of Object.entries(config.apiKeys)) {
       const providerId = ProviderIdSchema.safeParse(provider);
@@ -1085,8 +1204,19 @@ async function runAction(
       const keyVar = getProviderConfigEnvVar(providerId.data);
       if (keyVar && !process.env[keyVar]) {
         process.env[keyVar] = key;
+        apiKeyEnvVars.add(keyVar);
       }
     }
+  }
+
+  if (opts.verbose) {
+    const [configLoaded, apiKeysLoaded] = await Promise.all([
+      Bun.file(join(configDir, APP.configFile)).exists(),
+      Bun.file(join(configDir, APP.apiKeysFile)).exists(),
+    ]);
+    process.stderr.write(
+      formatConfigDiagnostics({ configDir, configLoaded, apiKeysLoaded }),
+    );
   }
 
   // In chat mode, skip stdin/prompt reading — input comes from the REPL
@@ -1174,6 +1304,26 @@ async function runAction(
       showCost: opts.cost,
     };
 
+    if (opts.verbose) {
+      const rawDiffModels = opts.diff
+        .split(",")
+        .map((m) => m.trim())
+        .filter(Boolean);
+      for (const rawModel of rawDiffModels) {
+        const resolvedModel = resolveAlias(config, rawModel);
+        process.stderr.write(
+          formatModelDiagnostics({
+            rawModel,
+            resolvedModel,
+            modelSource: "diff",
+            aliasExpanded: resolvedModel !== rawModel,
+            config,
+            apiKeyEnvVars,
+          }),
+        );
+      }
+    }
+
     try {
       const results = await runDiff(diffOptions);
       if (opts.stats) {
@@ -1237,6 +1387,25 @@ async function runAction(
     process.exit(1);
   }
 
+  if (opts.verbose) {
+    const rawModel = opts.model ?? config.model ?? APP.defaultModel;
+    const modelSource = opts.model
+      ? "cli"
+      : config.model
+        ? "config"
+        : "default";
+    process.stderr.write(
+      formatModelDiagnostics({
+        rawModel,
+        resolvedModel: modelString,
+        modelSource,
+        aliasExpanded: modelString !== rawModel,
+        config,
+        apiKeyEnvVars,
+      }),
+    );
+  }
+
   // If --chat is set, enter interactive chat mode instead of one-shot execution
   if (opts.chat) {
     let catalog:
@@ -1273,7 +1442,7 @@ async function runAction(
       resolveChatModel: (id) => {
         const selected = resolveAlias(config, id);
         return {
-          model: resolveModel(selected, config.customProviders, false),
+          model: resolveModel(selected, config.customProviders),
           modelString: selected,
         };
       },
@@ -1739,7 +1908,8 @@ export const mainCommand = defineCommand({
     verbose: {
       type: "boolean",
       alias: "v",
-      description: "Show intermediate chain outputs on stderr",
+      description:
+        "Show config/provider diagnostics and intermediate chain outputs on stderr",
       default: false,
     },
     plugins: {
