@@ -1273,7 +1273,7 @@ async function runAction(
       resolveChatModel: (id) => {
         const selected = resolveAlias(config, id);
         return {
-          model: resolveModel(selected, config.customProviders, false),
+          model: resolveModel(selected, config.customProviders),
           modelString: selected,
         };
       },

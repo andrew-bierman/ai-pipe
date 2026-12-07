@@ -338,6 +338,38 @@ export function parseModel(modelString: string): ParsedModel {
   return ModelStringSchema.parse(modelString);
 }
 
+/** Base error thrown when resolving a model provider fails. */
+export class ProviderResolutionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = new.target.name;
+  }
+}
+
+/** Error thrown when a model string references an unsupported provider. */
+export class UnknownProviderError extends ProviderResolutionError {
+  readonly provider: string;
+  readonly supportedProviders: readonly string[];
+
+  constructor(provider: string, supportedProviders: readonly string[]) {
+    super(
+      `Unknown provider "${provider}". Supported providers: ${supportedProviders.join(", ")}. Run "ai-pipe --providers" to see supported providers and their required environment variables.`,
+    );
+    this.provider = provider;
+    this.supportedProviders = supportedProviders;
+  }
+}
+
+/** Error thrown when required environment variables for a provider are missing. */
+export class MissingProviderEnvError extends ProviderResolutionError {
+  readonly missingVars: readonly string[];
+
+  constructor(missingVars: readonly string[], message: string) {
+    super(message);
+    this.missingVars = missingVars;
+  }
+}
+
 /**
  * Resolve a model string to an AI SDK LanguageModel instance.
  *
@@ -345,17 +377,14 @@ export function parseModel(modelString: string): ParsedModel {
  * are set, and returns a model instance from the provider registry.
  *
  * @param modelString - A string in "provider/model-id" format (e.g., "openai/gpt-4o").
+ * @param customProviders - Optional custom provider configurations from user config.
  * @returns An AI SDK LanguageModel ready for use with `generateText`/`streamText`.
- *
- * @remarks
- * Exits the process with code 1 if the provider is unknown or required
- * environment variables are missing. Error messages are written to stderr
- * with actionable guidance.
+ * @throws {UnknownProviderError} If the provider is not built-in or configured in `customProviders`.
+ * @throws {MissingProviderEnvError} If required environment variables for the provider are missing.
  */
 export function resolveModel(
   modelString: string,
   customProviders?: CustomProviders,
-  exitOnError = true,
 ) {
   const { provider, modelId, fullId } = parseModel(modelString);
   const custom = getCustomEndpoint(provider, customProviders);
@@ -372,11 +401,8 @@ export function resolveModel(
     const supported = [
       ...SUPPORTED_PROVIDERS,
       ...Object.keys(customProviders ?? {}),
-    ].join(", ");
-    const message = `Unknown provider "${provider}". Supported providers: ${supported}. Run "ai-pipe --providers" to see supported providers and their required environment variables.`;
-    if (!exitOnError) throw new Error(message);
-    console.error(`Error: ${message}`);
-    process.exit(1);
+    ];
+    throw new UnknownProviderError(provider, supported);
   }
 
   const envVars = PROVIDER_ENV_VARS[result.data];
@@ -398,9 +424,7 @@ export function resolveModel(
       ? ` Or add the key(s) to ~/.ai-pipe/apiKeys.json.`
       : "";
     const message = `Missing required environment variable(s): ${missingVars.join(", ")}.\nSet them with:\n  ${exportCmds}${apiKeysHint}`;
-    if (!exitOnError) throw new Error(message);
-    console.error(`Error: ${message}`);
-    process.exit(1);
+    throw new MissingProviderEnvError(missingVars, message);
   }
 
   return registry.languageModel(fullId as `${ProviderId}/${string}`);
