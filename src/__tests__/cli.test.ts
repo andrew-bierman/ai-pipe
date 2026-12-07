@@ -554,3 +554,70 @@ describe("CLI: errors go to stderr", () => {
     expect(exitCode).toBe(1);
   });
 });
+
+// ── Verbose Diagnostics ────────────────────────────────────────────────
+
+describe("CLI: --verbose diagnostics", () => {
+  test("emits redacted config and provider diagnostics to stderr only when --verbose is passed", async () => {
+    const cfgDir = makeTmpDir();
+    const secretKey = "sk-test-secret-value-must-not-leak";
+    await Bun.write(
+      join(cfgDir, "config.json"),
+      JSON.stringify({
+        aliases: { fast: "openai/gpt-4o-mini" },
+      }),
+    );
+    await Bun.write(
+      join(cfgDir, "apiKeys.json"),
+      JSON.stringify({ openai: secretKey }),
+    );
+
+    try {
+      const verboseResult = await runCLI(
+        [
+          "--verbose",
+          "-c",
+          cfgDir,
+          "-m",
+          "fast",
+          "--no-stream",
+          "--retries",
+          "0",
+          "hello",
+        ],
+        { env: CLEAN_ENV },
+      );
+
+      expect(verboseResult.stdout).toBe("");
+      expect(verboseResult.stderr).toContain(
+        `[verbose] Config directory: ${cfgDir}`,
+      );
+      expect(verboseResult.stderr).toContain("[verbose] config.json: loaded");
+      expect(verboseResult.stderr).toContain("[verbose] apiKeys.json: loaded");
+      expect(verboseResult.stderr).toContain(
+        "[verbose] Model input: fast (source: cli, alias expanded: yes)",
+      );
+      expect(verboseResult.stderr).toContain(
+        "[verbose] Resolved model: openai/gpt-4o-mini",
+      );
+      expect(verboseResult.stderr).toContain(
+        "[verbose] Provider: openai (built-in)",
+      );
+      expect(verboseResult.stderr).toContain(
+        "[verbose] Credentials: OPENAI_API_KEY: set via apiKeys.json",
+      );
+      expect(verboseResult.stderr).not.toContain(secretKey);
+
+      const nonVerboseResult = await runCLI(
+        ["-c", cfgDir, "-m", "fast", "--no-stream", "--retries", "0", "hello"],
+        { env: CLEAN_ENV },
+      );
+
+      expect(nonVerboseResult.stdout).toBe("");
+      expect(nonVerboseResult.stderr).not.toContain("[verbose]");
+      expect(nonVerboseResult.stderr).not.toContain(secretKey);
+    } finally {
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+});
