@@ -169,7 +169,7 @@ if (!HOME_DIR) {
     "Warning: Neither HOME nor USERPROFILE environment variable is set. Config paths may not resolve correctly.",
   );
 }
-const DEFAULT_CONFIG_DIR = join(HOME_DIR, APP.configDirName);
+export const DEFAULT_CONFIG_DIR = join(HOME_DIR, APP.configDirName);
 
 async function loadJsonFile<T>(
   path: string,

@@ -3,15 +3,18 @@ import { generateText } from "ai";
 import {
   getModelEndpoint,
   getProviderConfigEnvVar,
+  MissingProviderEnvError,
   ModelStringSchema,
   PROVIDER_ENV_VARS,
   PROVIDER_OPTIONAL_ENV_VARS,
   type ProviderId,
   ProviderIdSchema,
+  ProviderResolutionError,
   parseModel,
   registry,
   resolveModel,
   SUPPORTED_PROVIDERS,
+  UnknownProviderError,
 } from "../provider.ts";
 
 // ── ModelStringSchema ──────────────────────────────────────────────────
@@ -512,6 +515,102 @@ describe("resolveModel", () => {
     const m = resolveModel("gpt-4o-mini");
     expect(m).toBeDefined();
     expect(m.modelId).toBe("gpt-4o-mini");
+  });
+
+  test("throws UnknownProviderError for unsupported provider", () => {
+    let caught: unknown;
+    expect(() => {
+      try {
+        resolveModel("nonexistent/some-model", {
+          mycustom: { baseURL: "http://127.0.0.1:8080/v1" },
+        });
+      } catch (err) {
+        caught = err;
+        throw err;
+      }
+    }).toThrow(UnknownProviderError);
+
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).toBeInstanceOf(ProviderResolutionError);
+    expect(caught).toBeInstanceOf(UnknownProviderError);
+    const err = caught as UnknownProviderError;
+    expect(err.name).toBe("UnknownProviderError");
+    expect(err.provider).toBe("nonexistent");
+    expect(err.supportedProviders).toContain("openai");
+    expect(err.supportedProviders).toContain("mycustom");
+    expect(err.message).toContain('Unknown provider "nonexistent".');
+    expect(err.message).toContain("Supported providers:");
+    expect(err.message).toContain("mycustom");
+    expect(err.message).toContain('Run "ai-pipe --providers"');
+  });
+
+  test("throws MissingProviderEnvError when required API key env var is missing", () => {
+    delete process.env.OPENAI_API_KEY;
+    let caught: unknown;
+    expect(() => {
+      try {
+        resolveModel("openai/gpt-4o");
+      } catch (err) {
+        caught = err;
+        throw err;
+      }
+    }).toThrow(MissingProviderEnvError);
+
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).toBeInstanceOf(ProviderResolutionError);
+    expect(caught).toBeInstanceOf(MissingProviderEnvError);
+    const err = caught as MissingProviderEnvError;
+    expect(err.name).toBe("MissingProviderEnvError");
+    expect(err.missingVars).toEqual(["OPENAI_API_KEY"]);
+    expect(err.message).toContain(
+      "Missing required environment variable(s): OPENAI_API_KEY.",
+    );
+    expect(err.message).toContain("export OPENAI_API_KEY=<your-key>");
+    expect(err.message).toContain("~/.ai-pipe/apiKeys.json");
+  });
+
+  test("throws MissingProviderEnvError with all missing vars for multi-var provider", () => {
+    delete process.env.AWS_ACCESS_KEY_ID;
+    delete process.env.AWS_SECRET_ACCESS_KEY;
+    let caught: unknown;
+    expect(() => {
+      try {
+        resolveModel("bedrock/anthropic.claude-sonnet-4-2025-02-19");
+      } catch (err) {
+        caught = err;
+        throw err;
+      }
+    }).toThrow(MissingProviderEnvError);
+
+    expect(caught).toBeInstanceOf(MissingProviderEnvError);
+    const err = caught as MissingProviderEnvError;
+    expect(err.missingVars).toEqual([
+      "AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY",
+    ]);
+    expect(err.message).toContain("export AWS_ACCESS_KEY_ID=<your-key>");
+    expect(err.message).toContain("export AWS_SECRET_ACCESS_KEY=<your-key>");
+    expect(err.message).not.toContain("~/.ai-pipe/apiKeys.json");
+  });
+
+  test("throws MissingProviderEnvError with local base URL hint when AI_PIPE_LOCAL_BASE_URL is missing", () => {
+    delete process.env.AI_PIPE_LOCAL_BASE_URL;
+    let caught: unknown;
+    expect(() => {
+      try {
+        resolveModel("local/private-model");
+      } catch (err) {
+        caught = err;
+        throw err;
+      }
+    }).toThrow(MissingProviderEnvError);
+
+    expect(caught).toBeInstanceOf(MissingProviderEnvError);
+    const err = caught as MissingProviderEnvError;
+    expect(err.missingVars).toEqual(["AI_PIPE_LOCAL_BASE_URL"]);
+    expect(err.message).toContain(
+      "export AI_PIPE_LOCAL_BASE_URL=http://127.0.0.1:8080/v1",
+    );
   });
 });
 

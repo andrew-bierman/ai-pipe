@@ -6,6 +6,8 @@ import {
   buildPrompt,
   type CLIOptions,
   CLIOptionsSchema,
+  formatConfigDiagnostics,
+  formatModelDiagnostics,
   HistoryMessageSchema,
   HistorySchema,
   isValidSessionName,
@@ -1443,5 +1445,86 @@ describe("resolveOptions with aliases", () => {
     if (opts.model) opts.model = resolveAlias(config, opts.model);
     const result = resolveOptions(opts, config);
     expect(result.modelString).toBe("claude");
+  });
+});
+
+// ── Verbose Diagnostics ────────────────────────────────────────────────
+
+describe("formatConfigDiagnostics", () => {
+  test("formats loaded config.json and defaulted apiKeys.json", () => {
+    const out = formatConfigDiagnostics({
+      configDir: "/home/user/.ai-pipe",
+      configLoaded: true,
+      apiKeysLoaded: false,
+    });
+    expect(out).toContain("[verbose] Config directory: /home/user/.ai-pipe");
+    expect(out).toContain("[verbose] config.json: loaded");
+    expect(out).toContain("[verbose] apiKeys.json: defaulted");
+  });
+});
+
+describe("formatModelDiagnostics", () => {
+  test("reports built-in provider, alias expansion, and redacted credential status", () => {
+    const out = formatModelDiagnostics({
+      rawModel: "sonnet",
+      resolvedModel: "anthropic/claude-sonnet-4-5",
+      modelSource: "cli",
+      aliasExpanded: true,
+      config: { aliases: { sonnet: "anthropic/claude-sonnet-4-5" } },
+      apiKeyEnvVars: new Set(["ANTHROPIC_API_KEY"]),
+      env: { ANTHROPIC_API_KEY: "sk-ant-secret-value" },
+    });
+    expect(out).toContain(
+      "[verbose] Model input: sonnet (source: cli, alias expanded: yes)",
+    );
+    expect(out).toContain(
+      "[verbose] Resolved model: anthropic/claude-sonnet-4-5",
+    );
+    expect(out).toContain("[verbose] Provider: anthropic (built-in)");
+    expect(out).toContain(
+      "[verbose] Credentials: ANTHROPIC_API_KEY: set via apiKeys.json",
+    );
+    expect(out).not.toContain("sk-ant-secret-value");
+  });
+
+  test("reports custom provider endpoint and environment credential status", () => {
+    const out = formatModelDiagnostics({
+      rawModel: "myproxy/gpt-4o",
+      resolvedModel: "myproxy/gpt-4o",
+      modelSource: "config",
+      aliasExpanded: false,
+      config: {
+        customProviders: {
+          myproxy: {
+            baseURL: "https://proxy.example.com/v1",
+            apiKeyEnv: "MY_PROXY_KEY",
+          },
+        },
+      },
+      apiKeyEnvVars: new Set(),
+      env: { MY_PROXY_KEY: "super-secret-proxy-token" },
+    });
+    expect(out).toContain(
+      "[verbose] Model input: myproxy/gpt-4o (source: config, alias expanded: no)",
+    );
+    expect(out).toContain("[verbose] Provider: myproxy (custom)");
+    expect(out).toContain("[verbose] Endpoint: https://proxy.example.com/v1");
+    expect(out).toContain(
+      "[verbose] Credentials: MY_PROXY_KEY: set via environment",
+    );
+    expect(out).not.toContain("super-secret-proxy-token");
+  });
+
+  test("reports local provider endpoint and missing credentials", () => {
+    const out = formatModelDiagnostics({
+      rawModel: "openai/gpt-4o",
+      resolvedModel: "openai/gpt-4o",
+      modelSource: "default",
+      aliasExpanded: false,
+      config: {},
+      apiKeyEnvVars: new Set(),
+      env: {},
+    });
+    expect(out).toContain("[verbose] Credentials: OPENAI_API_KEY: missing");
   });
 });

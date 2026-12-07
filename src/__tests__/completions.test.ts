@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { generateCompletions } from "../completions.ts";
+import { generateCompletions, UnsupportedShellError } from "../completions.ts";
 import { SUPPORTED_PROVIDERS } from "../provider.ts";
 
 describe("generateCompletions", () => {
@@ -268,6 +268,40 @@ describe("generateCompletions", () => {
     test("includes shell completions for --completions flag", () => {
       const result = generateCompletions("bash");
       expect(result).toContain("bash zsh fish");
+    });
+  });
+
+  // ── error handling ──────────────────────────────────────────────
+
+  describe("error handling", () => {
+    test("throws UnsupportedShellError for unsupported shell", () => {
+      let caught: unknown;
+      try {
+        generateCompletions("powershell");
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(UnsupportedShellError);
+      expect(caught).toBeInstanceOf(Error);
+      const err = caught as UnsupportedShellError;
+      expect(err.name).toBe("UnsupportedShellError");
+      expect(err.shell).toBe("powershell");
+      expect(err.message).toBe(
+        'Unknown shell "powershell". Supported shells: bash zsh fish. Example: ai-pipe --completions bash',
+      );
+    });
+  });
+
+  // ── verbose descriptions ────────────────────────────────────────
+
+  describe("verbose descriptions", () => {
+    test("zsh and fish describe config/provider diagnostics and chain outputs", () => {
+      for (const shell of ["zsh", "fish"] as const) {
+        const result = generateCompletions(shell);
+        expect(result).toContain("config/provider diagnostics");
+        expect(result).toContain("chain outputs");
+      }
     });
   });
 });
