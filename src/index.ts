@@ -1,42 +1,26 @@
 #!/usr/bin/env bun
 import { join } from "node:path";
-import {
-  generateText,
-  type LanguageModel,
-  type ModelMessage,
-  RetryError,
-  stepCountIs,
-  streamText,
-  ToolLoopAgent,
-  type ToolSet,
-} from "ai";
+import type { ModelMessage, ToolSet } from "ai";
 import { defineCommand, renderUsage, runMain, showUsage } from "citty";
 import { z } from "zod";
 
 import pkg from "../package.json";
-import {
-  buildCacheKey,
-  getCachedResponse,
-  setCachedResponse,
-} from "./cache.ts";
+import { buildCacheKey } from "./cache.ts";
 import { executeChain, loadChainConfig } from "./chain.ts";
 import { startChat } from "./chat.ts";
 import { generateCompletions } from "./completions.ts";
 import {
   type Config,
   DEFAULT_CONFIG_DIR,
-  type GenerationSettings,
   getGenerationSettings,
   getProviderDefaults,
   listRoles,
-  loadConfig,
   loadRole,
   resolveAlias,
 } from "./config.ts";
 import { handleConfigCommand } from "./config-commands.ts";
 import { APP } from "./constants.ts";
-import type { UsageInfo } from "./cost.ts";
-import { calculateCost, formatCost, parseModelString } from "./cost.ts";
+import { parseModelString } from "./cost.ts";
 import {
   type DiffOptions,
   formatDiffJson,
@@ -44,14 +28,37 @@ import {
   runDiff,
 } from "./diff.ts";
 import {
-  formatOutput,
-  type OutputFormat,
-  OutputFormatSchema,
-} from "./formats.ts";
+  type AnySource,
+  buildJsonOutput,
+  type ExecutePromptParams,
+  executePrompt,
+  extractSources,
+  formatError,
+  formatSourcesText,
+  type JsonOutput,
+  JsonOutputSchema,
+} from "./execute.ts";
+import { formatOutput } from "./formats.ts";
 import { runInit } from "./init.ts";
+import {
+  type BuildPromptOptions,
+  buildPrompt,
+  loadAsDataUrl,
+  readFiles,
+  readImages,
+  readStdin,
+} from "./input.ts";
 import { renderMarkdown } from "./markdown.ts";
 import { loadMCPConfig, MCPManager } from "./mcp.ts";
 import { detectLocalModels, listModels } from "./models.ts";
+import {
+  type CLIOptions,
+  CLIOptionsSchema,
+  loadCliConfig,
+  parseRepeatableFlag,
+  resolveOptions,
+  resolveSamplingOptions,
+} from "./options.ts";
 import { PluginManager } from "./plugins.ts";
 import {
   getModelCacheScope,
@@ -120,378 +127,22 @@ export type HistoryMessage = z.infer<typeof HistoryMessageSchema>;
 /** Zod schema for validating a full conversation history (array of messages). */
 export const HistorySchema = z.array(HistoryMessageSchema);
 
-/** CLI option values as parsed by citty and validated by CLIOptionsSchema. */
-export interface CLIOptions {
-  model?: string;
-  system?: string;
-  role?: string;
-  file?: string[];
-  image?: string[];
-  json: boolean;
-  schema?: string;
-  stream: boolean;
-  markdown?: boolean;
-  cost: boolean;
-  stats?: boolean;
-  chat: boolean;
-  temperature?: number;
-  maxOutputTokens?: number;
-  config?: string;
-  providers?: boolean;
-  completions?: string;
-  session?: string;
-  roles?: boolean;
-  template?: string;
-  templates?: boolean;
-  cache: boolean;
-  updateCheck?: boolean;
-  retries?: number;
-  format?: OutputFormat;
-  tools?: string;
-  mcp?: string;
-  agent?: boolean;
-  agentTools?: string;
-  agentSteps?: number;
-  budget?: number;
-  chain?: string;
-  verbose?: boolean;
-  plugins?: string;
-  diff?: string;
-}
-
-/** Zod schema for validating and coercing CLI options from citty. */
-export const CLIOptionsSchema = z.object({
-  model: z.string().optional(),
-  system: z.string().optional(),
-  role: z.string().optional(),
-  file: z.array(z.string()).optional(),
-  image: z.array(z.string()).optional(),
-  json: z.boolean(),
-  schema: z.string().min(1).optional(),
-  stream: z.boolean(),
-  markdown: z.boolean().optional(),
-  cost: z.boolean().optional().default(false),
-  stats: z.boolean().optional(),
-  chat: z.boolean().optional().default(false),
-  temperature: z
-    .number()
-    .min(APP.temperature.min)
-    .max(APP.temperature.max)
-    .optional(),
-  maxOutputTokens: z.number().int().positive().optional(),
-  config: z.string().optional(),
-  providers: z.boolean().optional(),
-  completions: z.string().optional(),
-  session: z.string().optional(),
-  roles: z.boolean().optional(),
-  template: z.string().optional(),
-  templates: z.boolean().optional(),
-  cache: z.boolean().optional().default(true),
-  updateCheck: z.boolean().optional().default(true),
-  retries: z.number().int().nonnegative().optional(),
-  format: OutputFormatSchema.optional(),
-  tools: z.string().optional(),
-  mcp: z.string().optional(),
-  agent: z.boolean().optional(),
-  agentTools: z.string().optional(),
-  agentSteps: z.number().int().min(2).max(20).optional(),
-  budget: z.number().positive().optional(),
-  chain: z.string().optional(),
-  verbose: z.boolean().optional().default(false),
-  plugins: z.string().optional(),
-  diff: z.string().optional(),
-});
-
-/**
- * Zod schema for the structured JSON output emitted with `--json`.
- *
- * Aligned with the Vercel AI SDK's `LanguageModelUsage` and `FinishReason` types.
- * See `sdk-compat.test.ts` for compile-time alignment tests.
- */
-export const JsonOutputSchema = z.object({
-  text: z.string(),
-  model: z.string(),
-  usage: z.object({
-    inputTokens: z.number().optional(),
-    outputTokens: z.number().optional(),
-    totalTokens: z.number().optional(),
-    inputTokenDetails: z
-      .object({
-        noCacheTokens: z.number().optional(),
-        cacheReadTokens: z.number().optional(),
-        cacheWriteTokens: z.number().optional(),
-      })
-      .optional(),
-    outputTokenDetails: z
-      .object({
-        textTokens: z.number().optional(),
-        reasoningTokens: z.number().optional(),
-      })
-      .optional(),
-    raw: z.record(z.string(), z.unknown()).optional(),
-  }),
-  finishReason: z.string(),
-  sources: z
-    .array(
-      z.object({
-        url: z.string(),
-        title: z.string().optional(),
-      }),
-    )
-    .optional(),
-  reasoning: z.string().nullish(),
-  providerMetadata: z.record(z.string(), z.unknown()).optional(),
-});
-
-/** The structured JSON output type for `--json` mode. */
-export type JsonOutput = z.infer<typeof JsonOutputSchema>;
-
-/** A source from the AI SDK (discriminated union of 'url' and 'document' types). */
-export type AnySource = {
-  type: "source";
-  sourceType: string;
-  [key: string]: unknown;
+export {
+  type AnySource,
+  type BuildPromptOptions,
+  buildJsonOutput,
+  buildPrompt,
+  type CLIOptions,
+  CLIOptionsSchema,
+  extractSources,
+  formatSourcesText,
+  type JsonOutput,
+  JsonOutputSchema,
+  loadAsDataUrl,
+  readFiles,
+  readImages,
+  resolveOptions,
 };
-
-/** Filter sources to URL-type and extract {url, title?}. */
-export function extractSources(sources: AnySource[]): JsonOutput["sources"] {
-  const urlSources = sources.filter(
-    (s): s is AnySource & { sourceType: "url"; url: string; title?: string } =>
-      s.sourceType === "url" &&
-      typeof (s as Record<string, unknown>).url === "string",
-  );
-  if (urlSources.length === 0) return undefined;
-  return urlSources.map((s) => ({
-    url: s.url,
-    ...(s.title ? { title: s.title } : {}),
-  }));
-}
-
-/** Build a full JsonOutput from a generateText result. */
-export function buildJsonOutput(
-  result: {
-    text: string;
-    usage: JsonOutput["usage"];
-    finishReason: string;
-    sources?: AnySource[];
-    reasoningText?: string | undefined | null;
-    providerMetadata?: Record<string, unknown> | undefined;
-  },
-  opts: { modelString: string; text?: string; usage?: JsonOutput["usage"] },
-): JsonOutput {
-  const output: JsonOutput = {
-    text: opts.text ?? result.text,
-    model: opts.modelString,
-    usage: opts.usage ?? result.usage,
-    finishReason: result.finishReason,
-  };
-  const sources = extractSources(result.sources ?? []);
-  if (sources) output.sources = sources;
-  if (result.reasoningText) output.reasoning = result.reasoningText;
-  if (
-    result.providerMetadata &&
-    Object.keys(result.providerMetadata).length > 0
-  )
-    output.providerMetadata = result.providerMetadata;
-  return output;
-}
-
-/** Format sources as a numbered list for plain text output. */
-export function formatSourcesText(sources: AnySource[]): string {
-  const urlSources = extractSources(sources);
-  if (!urlSources || urlSources.length === 0) return "";
-  const lines = urlSources.map(
-    (s, i) => `[${i + 1}] ${s.title ? `${s.title} — ` : ""}${s.url}`,
-  );
-  return `\n\nSources:\n${lines.join("\n")}`;
-}
-
-/**
- * Load a file's content as a Data URL (base64 encoded).
- * Used for images and other binary attachments.
- */
-export async function loadAsDataUrl(
-  path: string,
-  mimeType: string,
-): Promise<string> {
-  const file = Bun.file(path);
-  if (!(await file.exists())) {
-    throw new Error(`File not found: ${path}`);
-  }
-  const arrayBuffer = await file.arrayBuffer();
-  const base64 = Buffer.from(arrayBuffer).toString("base64");
-  return `data:${mimeType};base64,${base64}`;
-}
-
-/**
- * Options for the loadOrExit helper function.
- */
-interface LoadOrExitOptions<T> {
-  label: string;
-  fn: (path: string) => Promise<T>;
-  paths: string[];
-}
-
-/**
- * Helper to reduce duplication between readFiles and readImages.
- * Validates file exists, then applies the processing function.
- * Throws with label-prefixed error message on failure.
- */
-async function loadOrExit<T>({
-  label,
-  fn,
-  paths,
-}: LoadOrExitOptions<T>): Promise<T[]> {
-  const results: T[] = [];
-  for (const path of paths) {
-    const file = Bun.file(path);
-    if (!(await file.exists())) {
-      throw new Error(`${label} not found: ${path}`);
-    }
-    results.push(await fn(path));
-  }
-  return results;
-}
-
-/**
- * Read one or more files and return their contents formatted as markdown
- * code blocks, each prefixed with the file path as a heading.
- *
- * @param paths - Array of file paths to read.
- * @returns A single string with all file contents, separated by double newlines.
- * @throws If any file does not exist.
- */
-export async function readFiles(paths: string[]): Promise<string> {
-  const parts = await loadOrExit({
-    label: "File",
-    fn: async (path: string) => {
-      const file = Bun.file(path);
-      return `# ${path}\n\`\`\`\n${await file.text()}\n\`\`\``;
-    },
-    paths,
-  });
-  return parts.join("\n\n");
-}
-
-/**
- * Read one or more image files and return them as base64-encoded data URLs.
- *
- * The MIME type is detected from each file's content. Used for vision model
- * support with the `-i` / `--image` CLI flag.
- *
- * @param paths - Array of image file paths to read.
- * @returns An array of objects with `url` properties containing data URLs.
- * @throws If any image file does not exist.
- */
-export async function readImages(paths: string[]): Promise<{ url: string }[]> {
-  return loadOrExit({
-    label: "Image",
-    fn: async (path: string) => {
-      const file = Bun.file(path);
-      const mimeType = file.type || "image/png";
-      const dataUrl = await loadAsDataUrl(path, mimeType);
-      return { url: dataUrl };
-    },
-    paths,
-  });
-}
-
-export interface BuildPromptOptions {
-  prompt: string | null;
-  fileContent?: string | null;
-  stdinContent?: string | null;
-}
-
-/**
- * Build the final prompt string from argument text, file contents, and stdin.
- *
- * Non-null parts are joined with double newlines. The order is:
- * argument prompt, file content, stdin content.
- * Breaking change (pre-1.0): signature changed from positional args to object param.
- *
- * @param options - Object containing prompt, fileContent, and stdinContent.
- * @returns The combined prompt string (may be empty if all inputs are null).
- */
-export function buildPrompt({
-  prompt,
-  fileContent = null,
-  stdinContent = null,
-}: BuildPromptOptions): string {
-  const parts: string[] = [];
-  if (prompt) parts.push(prompt);
-  if (fileContent) parts.push(fileContent);
-  if (stdinContent) parts.push(stdinContent);
-  return parts.join("\n\n");
-}
-
-/**
- * Resolve effective options by merging CLI flags, provider config, global config, and defaults.
- *
- * Priority order (highest to lowest): CLI flags > provider-specific config > global config > built-in defaults.
- *
- * After resolving the model string, the provider is extracted (e.g., "anthropic" from
- * "anthropic/claude-sonnet-4-5") and used to look up provider-specific overrides from
- * the config's `providers` section.
- *
- * @param opts - CLI options as parsed by citty.
- * @param config - Loaded configuration from config files.
- * @returns The merged options with all values resolved.
- */
-export function resolveOptions(
-  opts: CLIOptions,
-  config: Config,
-): {
-  modelString: string;
-  system: string | undefined;
-  temperature: number | undefined;
-  maxOutputTokens: number | undefined;
-  markdown: boolean;
-} {
-  // First resolve the model string to determine the provider
-  const modelString = resolveAlias(
-    config,
-    opts.model ?? config.model ?? APP.defaultModel,
-  );
-  const { provider } = parseModelString(modelString);
-
-  // Look up provider-specific overrides
-  const providerDefaults = getProviderDefaults(config, provider);
-
-  return {
-    modelString,
-    system:
-      opts.system ?? providerDefaults.system ?? config.system ?? undefined,
-    ...resolveSamplingOptions(opts, config, providerDefaults),
-    markdown: opts.markdown ?? false,
-  };
-}
-
-function resolveSamplingOptions(
-  opts: CLIOptions,
-  config: Config,
-  providerDefaults: ReturnType<typeof getProviderDefaults>,
-) {
-  return {
-    temperature:
-      opts.temperature ??
-      providerDefaults.temperature ??
-      config.temperature ??
-      undefined,
-    maxOutputTokens:
-      opts.maxOutputTokens ??
-      providerDefaults.maxOutputTokens ??
-      config.maxOutputTokens ??
-      undefined,
-  };
-}
-
-async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of Bun.stdin.stream()) {
-    chunks.push(Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks).toString("utf-8").trimEnd();
-}
 
 /**
  * Handle the `session` subcommand and its sub-actions.
@@ -695,279 +346,6 @@ export async function saveHistory(
   await Bun.write(path, JSON.stringify(messages, null, 2));
 }
 
-/** Parameters for the executePrompt helper */
-interface ExecutePromptParams {
-  model: LanguageModel;
-  modelString: string;
-  messages?: ModelMessage[];
-  prompt?: string;
-  system?: string;
-  temperature: number | undefined;
-  maxOutputTokens: number | undefined;
-  stream: boolean;
-  json: boolean;
-  format?: OutputFormat;
-  markdown: boolean;
-  showCost: boolean;
-  showStats?: boolean;
-  /** If provided, saves assistant response to session history */
-  session?: {
-    name: string;
-    messages: ModelMessage[];
-  };
-  structuredOutput?: StructuredOutput;
-  /** If provided, enables response caching (non-session, non-streaming only) */
-  cacheKey?: string | null;
-  /** If provided, tools available for the model to call */
-  tools?: Record<string, unknown>;
-  /** If provided, warn when cost exceeds this budget (in USD) */
-  budget?: number;
-  generation?: GenerationSettings;
-  agent?: { tools: ToolSet; steps: number };
-  /** Optional transform applied to response text before output (plugin afterResponse) */
-  afterResponseTransform?: (text: string) => Promise<string>;
-}
-
-/**
- * Unified prompt execution for both session and non-session modes.
- * Handles streaming vs non-streaming, JSON output, markdown rendering,
- * cost display, caching, and optional session history persistence.
- */
-async function executePrompt(params: ExecutePromptParams): Promise<void> {
-  const {
-    model,
-    modelString,
-    messages,
-    prompt,
-    system,
-    temperature,
-    maxOutputTokens,
-    stream,
-    json,
-    format,
-    markdown,
-    showCost,
-    showStats,
-    structuredOutput,
-    session,
-    cacheKey,
-    tools,
-    budget,
-    generation,
-    agent,
-    afterResponseTransform,
-  } = params;
-
-  // Check cache before making API call (only for non-session, non-streaming)
-  if (cacheKey) {
-    const cached = await getCachedResponse(cacheKey);
-    if (cached) {
-      if (format) {
-        const outputData: JsonOutput = {
-          text: cached.text,
-          model: cached.model,
-          usage: cached.usage,
-          finishReason: cached.finishReason,
-        };
-        const output = formatOutput(outputData, format);
-        process.stdout.write(`${output}\n`);
-      } else if (json) {
-        const output: JsonOutput = {
-          text: cached.text,
-          model: cached.model,
-          usage: cached.usage,
-          finishReason: cached.finishReason,
-        };
-        process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
-      } else {
-        const text = markdown
-          ? renderMarkdown(cached.text)
-          : `${cached.text}\n`;
-        process.stdout.write(text);
-      }
-      if (showStats) console.error("Stats: cache hit");
-      displayCostIfEnabled({ usage: cached.usage, modelString, showCost });
-      checkBudget({ usage: cached.usage, modelString, budget });
-      return;
-    }
-  }
-
-  // Build the common model call options with proper type narrowing
-  // Cast tools to satisfy AI SDK's ToolSet type constraint
-  const baseOptions = {
-    ...generation,
-    model,
-    temperature,
-    maxOutputTokens,
-    ...(structuredOutput ? { output: structuredOutput.output } : {}),
-    ...(tools
-      ? { tools: tools as Parameters<typeof generateText>[0]["tools"] }
-      : {}),
-  };
-  const callOptions =
-    messages !== undefined
-      ? { ...baseOptions, messages }
-      : { ...baseOptions, system, prompt: prompt ?? "" };
-
-  if (agent || structuredOutput || json || format || !stream) {
-    const startedAt = performance.now();
-    const result = agent
-      ? await new ToolLoopAgent({
-          ...baseOptions,
-          instructions: system,
-          allowSystemInMessages: true,
-          tools: agent.tools,
-          stopWhen: stepCountIs(agent.steps),
-          timeout:
-            typeof generation?.timeout === "number"
-              ? generation.timeout
-              : { totalMs: 60_000, ...generation?.timeout },
-        }).generate(messages ? { messages } : { prompt: prompt ?? "" })
-      : await generateText(callOptions);
-    if (agent && result.finishReason === "tool-calls") {
-      throw new Error(
-        "Agent stopped before producing a final answer. Check the configured tools and step limit.",
-      );
-    }
-    const usage = agent ? result.totalUsage : result.usage;
-    const elapsedMs = performance.now() - startedAt;
-
-    // Apply afterResponse plugin transform if provided
-    const responseText = afterResponseTransform
-      ? await afterResponseTransform(result.text)
-      : result.text;
-    const structuredJson = structuredOutput?.serialize(responseText);
-
-    // Store in cache if applicable (failures are non-fatal)
-    if (cacheKey) {
-      try {
-        await setCachedResponse(cacheKey, {
-          text: result.text,
-          usage: result.usage,
-          finishReason: result.finishReason,
-          model: modelString,
-        });
-      } catch {
-        // Cache write failure is not critical; the model response still succeeded
-      }
-    }
-
-    // Save to session history if applicable
-    if (session) {
-      session.messages.push({ role: "assistant", content: responseText });
-      await saveHistory(session.name, session.messages);
-    }
-
-    if (structuredJson !== undefined) {
-      process.stdout.write(`${structuredJson}\n`);
-    } else if (format) {
-      const outputData = buildJsonOutput(result, {
-        usage,
-        modelString,
-        text: responseText,
-      });
-      const output = formatOutput(outputData, format);
-      process.stdout.write(`${output}\n`);
-    } else if (json) {
-      const output = buildJsonOutput(result, {
-        usage,
-        modelString,
-        text: responseText,
-      });
-      process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
-    } else {
-      const sourcesText = formatSourcesText(result.sources ?? []);
-      const output = markdown
-        ? renderMarkdown(responseText + sourcesText)
-        : `${responseText}${sourcesText}\n`;
-      process.stdout.write(output);
-    }
-
-    if (showStats) printResponseStats({ usage, elapsedMs });
-    displayCostIfEnabled({ usage, modelString, showCost });
-    checkBudget({ usage, modelString, budget });
-  } else {
-    const startedAt = performance.now();
-    let firstTextMs: number | undefined;
-    // Capture API errors via the onError callback to prevent bun from
-    // dumping raw stack traces with request bodies, response headers,
-    // and cookies. Without this, bun's native ReadableStream error
-    // handling writes the full error to stderr before JS catch blocks fire.
-    let capturedApiError: unknown = null;
-    const result = streamText({
-      ...callOptions,
-      onError: ({ error }) => {
-        capturedApiError = error;
-      },
-    });
-
-    let fullResponse = "";
-    for await (const chunk of result.textStream) {
-      if (showStats && chunk) firstTextMs ??= performance.now() - startedAt;
-      if (!markdown) process.stdout.write(chunk);
-      fullResponse += chunk;
-    }
-    const elapsedMs = performance.now() - startedAt;
-    if (capturedApiError) throw capturedApiError;
-
-    const sourcesText = formatSourcesText((await result.sources) ?? []);
-    process.stdout.write(
-      markdown
-        ? renderMarkdown(fullResponse + sourcesText)
-        : `${sourcesText}\n`,
-    );
-
-    if (session) {
-      const text = afterResponseTransform
-        ? await afterResponseTransform(fullResponse)
-        : fullResponse;
-      session.messages.push({ role: "assistant", content: text });
-      await saveHistory(session.name, session.messages);
-    } else if (afterResponseTransform) {
-      await afterResponseTransform(fullResponse);
-    }
-
-    const usage = await result.usage;
-    if (showStats) printResponseStats({ usage, elapsedMs, firstTextMs });
-    displayCostIfEnabled({ usage, modelString, showCost });
-    checkBudget({ usage, modelString, budget });
-  }
-}
-
-/**
- * Format an error for display.
- *
- * For AI SDK API call errors (which carry a `statusCode`), produce a clean
- * one-line message instead of dumping stack traces, request bodies, and
- * response headers.
- */
-function formatError(err: unknown, modelString?: string): string {
-  if (RetryError.isInstance(err)) err = err.lastError;
-  if (err instanceof Error && "statusCode" in err) {
-    const statusCode = (err as Error & { statusCode: number }).statusCode;
-    // Determine the provider name for the error message
-    let providerEnvHint = "";
-    if (modelString) {
-      const { provider } = parseModelString(modelString);
-      const parsed = ProviderIdSchema.safeParse(provider);
-      if (parsed.success) {
-        const keyVar = getProviderConfigEnvVar(parsed.data);
-        if (keyVar) providerEnvHint = ` Check your ${keyVar}.`;
-      }
-    }
-    if (statusCode === 401) {
-      return `Invalid API key.${providerEnvHint}`;
-    }
-    if (statusCode === 429) {
-      return "Rate limited. Please wait and try again.";
-    }
-    // For other HTTP errors, extract just the first line of the message
-    const brief = err.message.split("\n")[0] ?? err.message;
-    return `API returned ${statusCode}: ${brief}`;
-  }
-  return err instanceof Error ? err.message : String(err);
-}
-
 export interface VerboseConfigDiagnosticsInput {
   configDir: string;
   configLoaded: boolean;
@@ -1074,15 +452,6 @@ export function formatModelDiagnostics({
   }
   lines.push(`[verbose] Credentials: ${credentials.join(", ")}`, "");
   return lines.join("\n");
-}
-
-async function loadCliConfig(configDir?: string): Promise<Config> {
-  try {
-    return await loadConfig(configDir);
-  } catch (err: unknown) {
-    console.error(`Error: ${formatError(err)}`);
-    process.exit(1);
-  }
 }
 
 async function runAction(
@@ -1616,7 +985,9 @@ async function runAction(
       markdown,
       showCost: opts.cost,
       showStats: opts.stats,
-      session: sessionName ? { name: sessionName, messages } : undefined,
+      session: sessionName
+        ? { name: sessionName, messages, saveHistory }
+        : undefined,
       cacheKey,
       tools: agent ? undefined : tools,
       agent,
@@ -1657,84 +1028,6 @@ async function runAction(
       clearTimeout(timeout);
     }
   }
-}
-
-interface DisplayCostOptions {
-  usage: UsageInfo | undefined;
-  modelString: string;
-  showCost: boolean;
-}
-
-/**
- * Display cost information if the --cost flag is set
- */
-function displayCostIfEnabled({
-  usage,
-  modelString,
-  showCost,
-}: DisplayCostOptions): void {
-  if (!showCost || !usage) return;
-
-  const { provider, modelId } = parseModelString(modelString);
-  const costInfo = calculateCost({ provider, modelId, usage });
-  const formattedCost = formatCost(costInfo);
-  console.error(`\n💰 Cost: ${formattedCost}`);
-}
-
-/**
- * Check if the cost of a request exceeds the budget, and print a warning if so.
- */
-function checkBudget({
-  usage,
-  modelString,
-  budget,
-}: {
-  usage: UsageInfo | undefined;
-  modelString: string;
-  budget: number | undefined;
-}): void {
-  if (budget === undefined || !usage) return;
-
-  const { provider, modelId } = parseModelString(modelString);
-  const costInfo = calculateCost({ provider, modelId, usage });
-  if (costInfo.totalCost > budget) {
-    console.error(
-      `⚠️  Budget exceeded: $${costInfo.totalCost.toFixed(4)} (budget: $${budget.toFixed(4)})`,
-    );
-  }
-}
-
-/**
- * Parse repeatable flags (-f/--file and -i/--image) from raw argv.
- *
- * citty does not support repeatable options natively, so we manually
- * extract all occurrences of the specified flags from process.argv.
- *
- * @param rawArgs - The raw argv array (typically process.argv.slice(2)).
- * @param shortFlag - The short form, e.g. "-f".
- * @param longFlag - The long form, e.g. "--file".
- * @returns An array of collected values, or undefined if none found.
- */
-function parseRepeatableFlag(
-  rawArgs: string[],
-  shortFlag: string,
-  longFlag: string,
-): string[] | undefined {
-  const values: string[] = [];
-  for (let i = 0; i < rawArgs.length; i++) {
-    const arg = rawArgs[i] as string | undefined;
-    if (arg === undefined) continue;
-    if (arg === shortFlag || arg === longFlag) {
-      const next = rawArgs[i + 1];
-      if (next !== undefined && !next.startsWith("-")) {
-        values.push(next);
-        i++; // skip the value
-      }
-    } else if (arg.startsWith(`${longFlag}=`)) {
-      values.push(arg.slice(longFlag.length + 1));
-    }
-  }
-  return values.length > 0 ? values : undefined;
 }
 
 /**
