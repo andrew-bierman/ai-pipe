@@ -738,6 +738,7 @@ Use `minor` or `major` when appropriate. When a higher version lands on `main`, 
 - [API Reference](docs/api.md)
 - [Provider Configuration](docs/providers.md)
 - [Examples](docs/examples.md)
+- [Release & Distribution Runbook](docs/release.md)
 - [Contributing Guide](CONTRIBUTING.md)
 
 ## 🤝 Contributing
