@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { BUILTIN_CLI_FLAGS, CLI_ARGS, CLI_SUBCOMMANDS } from "../cli-meta.ts";
 import { generateCompletions, UnsupportedShellError } from "../completions.ts";
+import { ShellSchema } from "../constants.ts";
+import { OutputFormatSchema } from "../formats.ts";
 import { SUPPORTED_PROVIDERS } from "../provider.ts";
 
 describe("generateCompletions", () => {
@@ -302,6 +305,96 @@ describe("generateCompletions", () => {
         expect(result).toContain("config/provider diagnostics");
         expect(result).toContain("chain outputs");
       }
+    });
+  });
+
+  // ── derived metadata ────────────────────────────────────────────
+
+  describe("derived metadata", () => {
+    test("includes --detect and models subcommand in bash, zsh, and fish", () => {
+      for (const shell of ShellSchema.options) {
+        const result = generateCompletions(shell);
+        expect(result).toContain("detect");
+        expect(result).toContain("models");
+      }
+      expect(generateCompletions("bash")).toContain("--detect");
+      expect(generateCompletions("zsh")).toContain("--detect");
+      expect(generateCompletions("fish")).toContain("-l detect");
+    });
+
+    test("derives all CLI_ARGS flags, negative booleans, aliases, and BUILTIN_CLI_FLAGS across all shells", () => {
+      const expectedFlags: Array<{ long: string; alias?: string }> =
+        Object.entries(CLI_ARGS).map(([key, def]) => {
+          const kebab = key.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+          const isNegated =
+            def.type === "boolean" &&
+            "default" in def &&
+            def.default === true &&
+            "negativeDescription" in def &&
+            Boolean(def.negativeDescription);
+          return {
+            long: isNegated ? `no-${kebab}` : kebab,
+            alias: "alias" in def ? def.alias : undefined,
+          };
+        });
+      for (const builtin of BUILTIN_CLI_FLAGS) {
+        expectedFlags.push({ long: builtin.name, alias: builtin.alias });
+      }
+
+      for (const shell of ShellSchema.options) {
+        const result = generateCompletions(shell);
+        for (const flag of expectedFlags) {
+          if (shell === "fish") {
+            expect(result).toContain(`-l ${flag.long}`);
+            if (flag.alias) {
+              expect(result).toContain(`-s ${flag.alias}`);
+            }
+          } else {
+            expect(result).toContain(`--${flag.long}`);
+            if (flag.alias) {
+              expect(result).toContain(`-${flag.alias}`);
+            }
+          }
+        }
+      }
+    });
+
+    test("derives --completions and --format choices from Zod schemas", () => {
+      const shellChoices = ShellSchema.options.join(" ");
+      const formatChoices = OutputFormatSchema.options.join(" ");
+
+      for (const shell of ShellSchema.options) {
+        const result = generateCompletions(shell);
+        expect(result).toContain(shellChoices);
+        expect(result).toContain(formatChoices);
+      }
+    });
+
+    test("derives all CLI_SUBCOMMANDS and nested actions across all shells", () => {
+      for (const shell of ShellSchema.options) {
+        const result = generateCompletions(shell);
+        for (const sub of CLI_SUBCOMMANDS) {
+          expect(result).toContain(sub.name);
+          if ("actions" in sub && Array.isArray(sub.actions)) {
+            for (const action of sub.actions) {
+              expect(result).toContain(action);
+            }
+          }
+        }
+      }
+    });
+
+    test("preserves repeatable file, file, and directory completion hints in zsh and fish", () => {
+      const zshResult = generateCompletions("zsh");
+      expect(zshResult).toContain("'*'{-f,--file}");
+      expect(zshResult).toContain("'*'{-i,--image}");
+      expect(zshResult).toContain(":_files");
+      expect(zshResult).toContain(":_directories");
+
+      const fishResult = generateCompletions("fish");
+      expect(fishResult).toContain("-l file");
+      expect(fishResult).toContain("-r -F");
+      expect(fishResult).toContain("(__fish_complete_directories)");
     });
   });
 });

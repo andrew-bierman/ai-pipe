@@ -8,6 +8,7 @@ import pkg from "../package.json";
 import { buildCacheKey } from "./cache.ts";
 import { executeChain, loadChainConfig } from "./chain.ts";
 import { startChat } from "./chat.ts";
+import { CLI_ARGS, CLI_SUBCOMMANDS } from "./cli-meta.ts";
 import { generateCompletions } from "./completions.ts";
 import {
   type Config,
@@ -1043,186 +1044,7 @@ export const mainCommand = defineCommand({
     version: pkg.version,
     description: APP.description,
   },
-  args: {
-    detect: {
-      type: "boolean",
-      description:
-        "Probe configured and local endpoints with the models command",
-    },
-    model: {
-      type: "string",
-      alias: "m",
-      description: "Model in provider/model-id format",
-    },
-    system: {
-      type: "string",
-      alias: "s",
-      description: "System prompt",
-    },
-    role: {
-      type: "string",
-      alias: "r",
-      description: `Use a role from ~/${APP.configDirName}/roles/`,
-    },
-    file: {
-      type: "string",
-      alias: "f",
-      description: "Include file contents in prompt (repeatable)",
-    },
-    image: {
-      type: "string",
-      alias: "i",
-      description: "Include image in prompt for vision models (repeatable)",
-    },
-    json: {
-      type: "boolean",
-      alias: "j",
-      description: "Output full JSON response object",
-      default: false,
-    },
-    schema: {
-      type: "string",
-      description: "Output validated JSON using a JSON Schema file",
-    },
-    format: {
-      type: "string",
-      alias: "F",
-      description: "Output format (json, yaml, csv, text)",
-    },
-    stream: {
-      type: "boolean",
-      description: "Stream output as it arrives",
-      negativeDescription: "Wait for full response, then print",
-      default: true,
-    },
-    cache: {
-      type: "boolean",
-      description: "Enable response caching",
-      negativeDescription: "Disable response caching",
-      default: true,
-    },
-    markdown: {
-      type: "boolean",
-      description: "Render markdown output",
-      negativeDescription: "Display plain text in chat",
-    },
-    stats: {
-      type: "boolean",
-      description: "Print token counts and timing to stderr",
-      default: false,
-    },
-    cost: {
-      type: "boolean",
-      description: "Show estimated cost of the request",
-      default: false,
-    },
-    chat: {
-      type: "boolean",
-      description: "Start interactive chat mode",
-      default: false,
-    },
-    temperature: {
-      type: "string",
-      alias: "t",
-      description: `Sampling temperature (${APP.temperature.min}-${APP.temperature.max})`,
-    },
-    maxOutputTokens: {
-      type: "string",
-      description: "Maximum tokens to generate",
-    },
-    config: {
-      type: "string",
-      alias: "c",
-      description: "Path to config directory",
-    },
-    session: {
-      type: "string",
-      alias: "C",
-      description: "Session name for conversation history",
-    },
-    providers: {
-      type: "boolean",
-      description: "List supported providers and their API key status",
-      default: false,
-    },
-    roles: {
-      type: "boolean",
-      description: `List available roles from ~/${APP.configDirName}/roles/`,
-      default: false,
-    },
-    template: {
-      type: "string",
-      alias: "T",
-      description: `Use a template from ~/${APP.configDirName}/templates/`,
-    },
-    templates: {
-      type: "boolean",
-      description: `List available templates from ~/${APP.configDirName}/templates/`,
-      default: false,
-    },
-    completions: {
-      type: "string",
-      description: `Generate shell completions (${APP.supportedShells.join(", ")})`,
-    },
-    retries: {
-      type: "string",
-      description: "Number of retries on rate limit or transient errors",
-    },
-    tools: {
-      type: "string",
-      description: "Path to tools configuration file (JSON)",
-    },
-    mcp: {
-      type: "string",
-      description: "Path to MCP server configuration file (JSON)",
-    },
-    agent: {
-      type: "boolean",
-      description:
-        "Run a bounded tool loop with explicitly authorized MCP tools",
-    },
-    agentTools: {
-      type: "string",
-      description: "Comma-separated MCP tool names authorized to execute",
-    },
-    agentSteps: {
-      type: "string",
-      description: "Maximum agent model calls (2–20, default 5)",
-    },
-    budget: {
-      type: "string",
-      alias: "B",
-      description: "Max dollar budget per request (e.g., 0.05)",
-    },
-    chain: {
-      type: "string",
-      description: "Path to chain config JSON file for multi-step LLM calls",
-    },
-    verbose: {
-      type: "boolean",
-      alias: "v",
-      description:
-        "Show config/provider diagnostics and intermediate chain outputs on stderr",
-      default: false,
-    },
-    plugins: {
-      type: "string",
-      alias: "P",
-      description: "Path to plugins configuration file (JSON)",
-    },
-    diff: {
-      type: "string",
-      alias: "D",
-      description:
-        "Compare models (comma-separated, e.g., openai/gpt-4o,anthropic/claude-sonnet-4-5)",
-    },
-    updateCheck: {
-      type: "boolean",
-      description: "Check for updates after execution",
-      negativeDescription: "Disable update notifications",
-      default: true,
-    },
-  },
+  args: CLI_ARGS,
   async run({ args, rawArgs }) {
     // Collect positional args (prompt words) from citty's _ array
     const promptArgs = args._ || [];
@@ -1363,21 +1185,13 @@ if (import.meta.main) {
   runMain(mainCommand, {
     showUsage: async (cmd, parent) => {
       const usage = await renderUsage(cmd, parent);
-      const subcommands: [string, string][] = [
-        ["init", "Run interactive setup wizard"],
-        ["models [provider]", "List advertised model IDs"],
-        ["config", "Manage configuration (set, show, reset, path)"],
-        [
-          "session",
-          "Manage conversation sessions (list, export, import, delete)",
-        ],
-      ];
-      const maxName = Math.max(...subcommands.map(([n]) => n.length));
-      const lines = subcommands
-        .map(
-          ([name, desc]) => `  \x1b[36m${name.padEnd(maxName)}\x1b[0m  ${desc}`,
-        )
-        .join("\n");
+      const maxName = Math.max(
+        ...CLI_SUBCOMMANDS.map((subcommand) => subcommand.usageName.length),
+      );
+      const lines = CLI_SUBCOMMANDS.map(
+        (subcommand) =>
+          `  \x1b[36m${subcommand.usageName.padEnd(maxName)}\x1b[0m  ${subcommand.description}`,
+      ).join("\n");
       console.log(
         `${usage}\n\n\x1b[1m\x1b[4mCOMMANDS\x1b[0m\n\n${lines}\n\n  Use \x1b[36m${APP.name} <command> --help\x1b[0m for more information about a command.\n`,
       );
