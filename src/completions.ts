@@ -1,10 +1,179 @@
+import {
+  BUILTIN_CLI_FLAGS,
+  CLI_ARGS,
+  CLI_SUBCOMMANDS,
+  type CliSubcommand,
+} from "./cli-meta.ts";
 import { APP, type Shell, ShellSchema } from "./constants.ts";
+import { OutputFormatSchema } from "./formats.ts";
 import { SUPPORTED_PROVIDERS } from "./provider.ts";
 
 const providers = SUPPORTED_PROVIDERS.join(" ");
-const shells = APP.supportedShells.join(" ");
 const name = APP.name;
 const funcName = APP.name.replace(/-/g, "_");
+
+interface DerivedCliFlag {
+  readonly long: string;
+  readonly alias?: string;
+  readonly description: string;
+  readonly takesValue: boolean;
+}
+
+type CompletionHint =
+  | {
+      readonly kind: "provider-prefix";
+      readonly valueHint: string;
+    }
+  | {
+      readonly kind: "files";
+      readonly valueHint: string;
+      readonly repeatable?: boolean;
+    }
+  | {
+      readonly kind: "directories";
+      readonly valueHint: string;
+    }
+  | {
+      readonly kind: "choices";
+      readonly valueHint: string;
+      readonly choices: readonly string[];
+    }
+  | {
+      readonly kind: "value";
+      readonly valueHint: string;
+    };
+
+/** Per-flag completion hints for dynamic, file, directory, enum, and free-text values. */
+const COMPLETION_HINTS: Readonly<Record<string, CompletionHint>> = {
+  model: { kind: "provider-prefix", valueHint: "model" },
+  system: { kind: "value", valueHint: "prompt" },
+  role: { kind: "value", valueHint: "role" },
+  template: { kind: "value", valueHint: "template" },
+  file: { kind: "files", valueHint: "file", repeatable: true },
+  image: { kind: "files", valueHint: "file", repeatable: true },
+  schema: { kind: "files", valueHint: "schema" },
+  format: {
+    kind: "choices",
+    valueHint: "format",
+    choices: OutputFormatSchema.options,
+  },
+  temperature: { kind: "value", valueHint: "temp" },
+  "max-output-tokens": { kind: "value", valueHint: "tokens" },
+  config: { kind: "directories", valueHint: "dir" },
+  session: { kind: "value", valueHint: "session" },
+  completions: {
+    kind: "choices",
+    valueHint: "shell",
+    choices: ShellSchema.options,
+  },
+  retries: { kind: "value", valueHint: "retries" },
+  tools: { kind: "files", valueHint: "file" },
+  "agent-tools": { kind: "value", valueHint: "names" },
+  "agent-steps": { kind: "value", valueHint: "count" },
+  mcp: { kind: "files", valueHint: "file" },
+  chain: { kind: "files", valueHint: "file" },
+  plugins: { kind: "files", valueHint: "file" },
+  budget: { kind: "value", valueHint: "budget" },
+  diff: { kind: "value", valueHint: "models" },
+};
+
+function toKebabCase(key: string): string {
+  return key.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+}
+
+function escapePosixSingleQuotes(value: string): string {
+  return value.replace(/'/g, "'\\''");
+}
+
+function escapeFishSingleQuotes(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+function escapeZshBracketText(value: string): string {
+  return escapePosixSingleQuotes(value)
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]");
+}
+
+function resolveAlias(
+  alias: string | readonly string[] | undefined,
+): string | undefined {
+  if (typeof alias === "string" && alias.length > 0) {
+    return alias;
+  }
+  if (
+    Array.isArray(alias) &&
+    typeof alias[0] === "string" &&
+    alias[0].length > 0
+  ) {
+    return alias[0];
+  }
+  return undefined;
+}
+
+function deriveCliFlags(): readonly DerivedCliFlag[] {
+  const derived: DerivedCliFlag[] = [];
+
+  for (const [key, def] of Object.entries(CLI_ARGS)) {
+    const kebab = toKebabCase(key);
+    const isNegatedBoolean =
+      def.type === "boolean" &&
+      "default" in def &&
+      def.default === true &&
+      "negativeDescription" in def &&
+      typeof def.negativeDescription === "string" &&
+      def.negativeDescription.length > 0;
+
+    const long = isNegatedBoolean ? `no-${kebab}` : kebab;
+    const description = isNegatedBoolean
+      ? (def.negativeDescription as string)
+      : (def.description ?? "");
+    const alias = "alias" in def ? resolveAlias(def.alias) : undefined;
+
+    derived.push({
+      long,
+      alias,
+      description,
+      takesValue: def.type !== "boolean",
+    });
+  }
+
+  for (const builtin of BUILTIN_CLI_FLAGS) {
+    derived.push({
+      long: builtin.name,
+      alias: builtin.alias,
+      description: builtin.description,
+      takesValue: false,
+    });
+  }
+
+  return derived;
+}
+
+function getFlagHint(flag: DerivedCliFlag): CompletionHint | undefined {
+  const explicit = COMPLETION_HINTS[flag.long];
+  if (explicit) {
+    return explicit;
+  }
+  if (flag.takesValue) {
+    return { kind: "value", valueHint: "value" };
+  }
+  return undefined;
+}
+
+function flagPatterns(flag: DerivedCliFlag): string {
+  return flag.alias ? `-${flag.alias}|--${flag.long}` : `--${flag.long}`;
+}
+
+function getNestedSubcommands(): readonly (CliSubcommand & {
+  readonly actions: readonly string[];
+})[] {
+  const subcommands: readonly CliSubcommand[] = CLI_SUBCOMMANDS;
+  return subcommands.filter(
+    (sub): sub is CliSubcommand & { readonly actions: readonly string[] } =>
+      Array.isArray(sub.actions) && sub.actions.length > 0,
+  );
+}
 
 /**
  * Error thrown when shell completions are requested for an unsupported shell.
@@ -57,39 +226,75 @@ export function generateCompletions(shell: string): string {
 }
 
 function bash(): string {
-  return `# ${name} bash completions
-# Add to ~/.bashrc: eval "$(${name} --completions bash)"
-_${funcName}_completions() {
-  local cur prev opts providers subcommands config_subcommands
-  COMPREPLY=()
-  cur="\${COMP_WORDS[COMP_CWORD]}"
-  prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  opts="--model -m --system -s --role -r --roles --template -T --templates --file -f --image -i --json -j --schema --format -F --no-stream --no-cache --temperature -t --max-output-tokens --config -c --cost --stats --markdown --chat --session -C --budget -B --retries --diff -D --providers --completions --tools --mcp --agent --agent-tools --agent-steps --chain --verbose -v --plugins -P --no-update-check --version -V --help -h"
-  providers="${providers}"
-  subcommands="init config session"
-  config_subcommands="set show reset path"
-  session_subcommands="list export import delete"
+  const flags = deriveCliFlags();
+  const nestedSubs = getNestedSubcommands();
 
-  # Handle config subcommands
-  if [[ "\${COMP_WORDS[1]}" == "config" ]]; then
+  const opts = flags
+    .flatMap((f) =>
+      f.alias ? [`--${f.long}`, `-${f.alias}`] : [`--${f.long}`],
+    )
+    .join(" ");
+
+  const subcommandList = CLI_SUBCOMMANDS.map((s) => s.name).join(" ");
+  const subcommandVars = nestedSubs
+    .map((s) => `${s.name}_subcommands="${s.actions.join(" ")}"`)
+    .join("\n  ");
+  const subcommandVarNames = nestedSubs
+    .map((s) => `${s.name}_subcommands`)
+    .join(" ");
+
+  const nestedHandlers = nestedSubs
+    .map(
+      (s) => `  # Handle ${s.name} subcommands
+  if [[ "\${COMP_WORDS[1]}" == "${s.name}" ]]; then
     if [[ \${COMP_CWORD} -eq 2 ]]; then
-      COMPREPLY=( $(compgen -W "\${config_subcommands}" -- "\${cur}") )
+      COMPREPLY=( $(compgen -W "\${${s.name}_subcommands}" -- "\${cur}") )
       return 0
     fi
     return 0
-  fi
+  fi`,
+    )
+    .join("\n\n");
 
-  # Handle session subcommands
-  if [[ "\${COMP_WORDS[1]}" == "session" ]]; then
-    if [[ \${COMP_CWORD} -eq 2 ]]; then
-      COMPREPLY=( $(compgen -W "\${session_subcommands}" -- "\${cur}") )
+  const providerFlags: string[] = [];
+  const fileFlags: string[] = [];
+  const dirFlags: string[] = [];
+  const valueFlags: string[] = [];
+  const choiceCases: string[] = [];
+
+  for (const flag of flags) {
+    const hint = getFlagHint(flag);
+    if (!hint) continue;
+    const pattern = flagPatterns(flag);
+
+    switch (hint.kind) {
+      case "provider-prefix":
+        providerFlags.push(pattern);
+        break;
+      case "files":
+        fileFlags.push(pattern);
+        break;
+      case "directories":
+        dirFlags.push(pattern);
+        break;
+      case "choices":
+        choiceCases.push(
+          `    ${pattern})
+      COMPREPLY=( $(compgen -W "${hint.choices.join(" ")}" -- "\${cur}") )
       return 0
-    fi
-    return 0
-  fi
+      ;;`,
+        );
+        break;
+      case "value":
+        valueFlags.push(pattern);
+        break;
+    }
+  }
 
-  case "\${prev}" in
-    -m|--model)
+  const caseBranches: string[] = [];
+  if (providerFlags.length > 0) {
+    caseBranches.push(
+      `    ${providerFlags.join("|")})
       local models=""
       for p in \${providers}; do
         models="\${models} \${p}/"
@@ -97,26 +302,50 @@ _${funcName}_completions() {
       COMPREPLY=( $(compgen -W "\${models}" -- "\${cur}") )
       compopt -o nospace
       return 0
-      ;;
-    -f|--file|-i|--image|--tools|--mcp|--chain|-P|--plugins|--schema)
+      ;;`,
+    );
+  }
+  if (fileFlags.length > 0) {
+    caseBranches.push(
+      `    ${fileFlags.join("|")})
       COMPREPLY=( $(compgen -f -- "\${cur}") )
       return 0
-      ;;
-    -c|--config)
+      ;;`,
+    );
+  }
+  if (dirFlags.length > 0) {
+    caseBranches.push(
+      `    ${dirFlags.join("|")})
       COMPREPLY=( $(compgen -d -- "\${cur}") )
       return 0
-      ;;
-    --completions)
-      COMPREPLY=( $(compgen -W "${shells}" -- "\${cur}") )
+      ;;`,
+    );
+  }
+  caseBranches.push(...choiceCases);
+  if (valueFlags.length > 0) {
+    caseBranches.push(
+      `    ${valueFlags.join("|")})
       return 0
-      ;;
-    -F|--format)
-      COMPREPLY=( $(compgen -W "json yaml csv text" -- "\${cur}") )
-      return 0
-      ;;
-    -C|--session|-s|--system|-r|--role|-T|--template|-t|--temperature|--max-output-tokens|-B|--budget|--retries|-D|--diff)
-      return 0
-      ;;
+      ;;`,
+    );
+  }
+
+  return `# ${name} bash completions
+# Add to ~/.bashrc: eval "$(${name} --completions bash)"
+_${funcName}_completions() {
+  local cur prev opts providers subcommands${subcommandVarNames ? ` ${subcommandVarNames}` : ""}
+  COMPREPLY=()
+  cur="\${COMP_WORDS[COMP_CWORD]}"
+  prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  opts="${opts}"
+  providers="${providers}"
+  subcommands="${subcommandList}"
+  ${subcommandVars}
+
+${nestedHandlers}
+
+  case "\${prev}" in
+${caseBranches.join("\n")}
   esac
 
   if [[ \${cur} == -* ]]; then
@@ -134,72 +363,88 @@ complete -F _${funcName}_completions ${name}
 complete -F _${funcName}_completions ai`;
 }
 
+function formatZshArgSpec(flag: DerivedCliFlag): string {
+  const hint = getFlagHint(flag);
+  const desc = escapeZshBracketText(flag.description);
+
+  let suffix = "";
+  if (hint) {
+    switch (hint.kind) {
+      case "provider-prefix":
+        suffix = `:${hint.valueHint}:->models`;
+        break;
+      case "files":
+        suffix = `:${hint.valueHint}:_files`;
+        break;
+      case "directories":
+        suffix = `:${hint.valueHint}:_directories`;
+        break;
+      case "choices":
+        suffix = `:${hint.valueHint}:(${hint.choices.join(" ")})`;
+        break;
+      case "value":
+        suffix = `:${hint.valueHint}:`;
+        break;
+    }
+  }
+
+  if (flag.alias) {
+    const prefix =
+      hint?.kind === "files" && hint.repeatable
+        ? "'*'"
+        : `'(-${flag.alias} --${flag.long})'`;
+    return `${prefix}{-${flag.alias},--${flag.long}}'[${desc}]${suffix}'`;
+  }
+
+  return `'--${flag.long}[${desc}]${suffix}'`;
+}
+
 function zsh(): string {
+  const flags = deriveCliFlags();
+  const nestedSubs = getNestedSubcommands();
+
+  const subcommandsEntries = CLI_SUBCOMMANDS.map(
+    (s) =>
+      `'${escapePosixSingleQuotes(s.name)}:${escapePosixSingleQuotes(s.description)}'`,
+  ).join(" ");
+
+  const nestedArrayDecls = nestedSubs
+    .map(
+      (s) =>
+        `${s.name}_subcommands=(${s.actions.map((a) => `'${escapePosixSingleQuotes(a)}'`).join(" ")})`,
+    )
+    .join("\n  ");
+  const nestedLocalVars = nestedSubs
+    .map((s) => `${s.name}_subcommands`)
+    .join(" ");
+
+  const nestedHandlers = nestedSubs
+    .map(
+      (s) => `  # Handle ${s.name} subcommands
+  if [[ "\${words[2]}" == "${s.name}" ]]; then
+    if [[ \${CURRENT} -eq 3 ]]; then
+      _describe -t commands '${s.name} command' ${s.name}_subcommands
+      return 0
+    fi
+    return 0
+  fi`,
+    )
+    .join("\n\n");
+
+  const argSpecs = flags.map((f) => `    ${formatZshArgSpec(f)} \\`).join("\n");
+
   return `# ${name} zsh completions
 # Add to ~/.zshrc: eval "$(${name} --completions zsh)"
 _${funcName}() {
-  local -a providers subcommands config_subcommands session_subcommands
+  local -a providers subcommands${nestedLocalVars ? ` ${nestedLocalVars}` : ""}
   providers=(${SUPPORTED_PROVIDERS.map((p) => `'${p}/'`).join(" ")})
-  subcommands=('init:Run interactive setup wizard' 'config:Manage configuration' 'session:Manage conversation sessions')
-  config_subcommands=('set:Set a config value' 'show:Show current config' 'reset:Reset config to defaults' 'path:Print config directory path')
-  session_subcommands=('list:List all saved sessions' 'export:Export a session (json or md)' 'import:Import a session from file' 'delete:Delete a session')
+  subcommands=(${subcommandsEntries})
+  ${nestedArrayDecls}
 
-  # Handle config subcommands
-  if [[ "\${words[2]}" == "config" ]]; then
-    if [[ \${CURRENT} -eq 3 ]]; then
-      _describe -t commands 'config command' config_subcommands
-      return 0
-    fi
-    return 0
-  fi
-
-  # Handle session subcommands
-  if [[ "\${words[2]}" == "session" ]]; then
-    if [[ \${CURRENT} -eq 3 ]]; then
-      _describe -t commands 'session command' session_subcommands
-      return 0
-    fi
-    return 0
-  fi
+${nestedHandlers}
 
   _arguments -s \\
-    '(-m --model)'{-m,--model}'[Model in provider/model-id format]:model:->models' \\
-    '(-s --system)'{-s,--system}'[System prompt]:prompt:' \\
-    '(-r --role)'{-r,--role}'[Role name from roles directory]:role:' \\
-    '--roles[List available roles]' \\
-    '(-T --template)'{-T,--template}'[Template name from templates directory]:template:' \\
-    '--templates[List available templates]' \\
-    '*'{-f,--file}'[Include file contents]:file:_files' \\
-    '*'{-i,--image}'[Include image file (repeatable)]:file:_files' \\
-    '(-j --json)'{-j,--json}'[Output full JSON response object]' \\
-    '--schema[Validate model output against a JSON Schema file]:schema:_files' \\
-    '(-F --format)'{-F,--format}'[Output format (json, yaml, csv, text)]:format:(json yaml csv text)' \\
-    '--no-stream[Wait for full response, then print]' \\
-    '--no-cache[Disable response caching]' \\
-    '(-t --temperature)'{-t,--temperature}'[Sampling temperature (${APP.temperature.min}-${APP.temperature.max})]:temp:' \\
-    '--max-output-tokens[Maximum tokens to generate]:tokens:' \\
-    '(-c --config)'{-c,--config}'[Path to config directory]:dir:_directories' \\
-    '--cost[Show token usage and cost after response]' \\
-    '--stats[Print token counts and timing to stderr]' \\
-    '--markdown[Render response as formatted markdown]' \\
-    '--chat[Start interactive chat mode]' \\
-    '(-C --session)'{-C,--session}'[Session name for conversation continuity]:session:' \\
-    '(-B --budget)'{-B,--budget}'[Max dollar budget per request]:budget:' \\
-    '--providers[List supported providers]' \\
-    '--completions[Generate shell completions]:shell:(${shells})' \\
-    '--retries[Number of retries on rate limit or transient errors]:retries:' \\
-    '--tools[Path to tools configuration file (JSON)]:file:_files' \\
-    '--agent[Run a bounded MCP tool loop]' \\
-    '--agent-tools[Authorized MCP tool names]:names:' \\
-    '--agent-steps[Maximum agent model calls]:count:' \\
-    '--mcp[Path to MCP server configuration file (JSON)]:file:_files' \\
-    '--chain[Path to chain config JSON file]:file:_files' \\
-    '(-v --verbose)'{-v,--verbose}'[Show config/provider diagnostics and intermediate chain outputs on stderr]' \\
-    '(-P --plugins)'{-P,--plugins}'[Path to plugins configuration file (JSON)]:file:_files' \\
-    '(-D --diff)'{-D,--diff}'[Compare models (comma-separated)]:models:' \\
-    '--no-update-check[Disable update notifications]' \\
-    '(-V --version)'{-V,--version}'[Print version]' \\
-    '(-h --help)'{-h,--help}'[Print help]' \\
+${argSpecs}
     '1:command:->subcmd' \\
     '*:prompt:' \\
     && return 0
@@ -217,65 +462,73 @@ compdef _${funcName} ${name}
 compdef _${funcName} ai`;
 }
 
+function formatFishFlag(flag: DerivedCliFlag): string {
+  const parts = [`complete -c ${name}`];
+  if (flag.alias) {
+    parts.push(`-s ${flag.alias}`);
+  }
+  parts.push(`-l ${flag.long}`);
+  parts.push(`-d '${escapeFishSingleQuotes(flag.description)}'`);
+
+  const hint = getFlagHint(flag);
+  if (hint) {
+    switch (hint.kind) {
+      case "provider-prefix":
+        parts.push(
+          `-x -a '${SUPPORTED_PROVIDERS.map((p) => `${p}/`).join(" ")}'`,
+        );
+        break;
+      case "files":
+        parts.push("-r -F");
+        break;
+      case "directories":
+        parts.push("-x -a '(__fish_complete_directories)'");
+        break;
+      case "choices":
+        parts.push(`-x -a '${hint.choices.join(" ")}'`);
+        break;
+      case "value":
+        parts.push("-x");
+        break;
+    }
+  }
+
+  return parts.join(" ");
+}
+
 function fish(): string {
+  const flags = deriveCliFlags();
+  const nestedSubs = getNestedSubcommands();
+
+  const subcommandLines = CLI_SUBCOMMANDS.map(
+    (s) =>
+      `complete -c ${name} -n '__fish_use_subcommand' -a '${escapeFishSingleQuotes(s.name)}' -d '${escapeFishSingleQuotes(s.description)}'`,
+  ).join("\n");
+
+  const nestedSections = nestedSubs
+    .map((s) => {
+      const lines = s.actions
+        .map(
+          (a) =>
+            `complete -c ${name} -n '__fish_seen_subcommand_from ${s.name}' -a '${escapeFishSingleQuotes(a)}'`,
+        )
+        .join("\n");
+      return `# ${s.name} subcommands\n${lines}`;
+    })
+    .join("\n\n");
+
+  const flagLines = flags.map(formatFishFlag).join("\n");
+
   return `# ${name} fish completions
 # Add to ~/.config/fish/completions/${name}.fish
 
 # Subcommands
-complete -c ${name} -n '__fish_use_subcommand' -a 'init' -d 'Run interactive setup wizard'
-complete -c ${name} -n '__fish_use_subcommand' -a 'config' -d 'Manage configuration'
-complete -c ${name} -n '__fish_use_subcommand' -a 'session' -d 'Manage conversation sessions'
+${subcommandLines}
 
-# Config subcommands
-complete -c ${name} -n '__fish_seen_subcommand_from config' -a 'set' -d 'Set a config value'
-complete -c ${name} -n '__fish_seen_subcommand_from config' -a 'show' -d 'Show current config'
-complete -c ${name} -n '__fish_seen_subcommand_from config' -a 'reset' -d 'Reset config to defaults'
-complete -c ${name} -n '__fish_seen_subcommand_from config' -a 'path' -d 'Print config directory path'
-
-# Session subcommands
-complete -c ${name} -n '__fish_seen_subcommand_from session' -a 'list' -d 'List all saved sessions'
-complete -c ${name} -n '__fish_seen_subcommand_from session' -a 'export' -d 'Export a session (json or md)'
-complete -c ${name} -n '__fish_seen_subcommand_from session' -a 'import' -d 'Import a session from file'
-complete -c ${name} -n '__fish_seen_subcommand_from session' -a 'delete' -d 'Delete a session'
+${nestedSections}
 
 # Global options
-complete -c ${name} -s m -l model -d 'Model in provider/model-id format' -x -a '${SUPPORTED_PROVIDERS.map((p) => `${p}/`).join(" ")}'
-complete -c ${name} -s s -l system -d 'System prompt' -x
-complete -c ${name} -s r -l role -d 'Role name from roles directory' -x
-complete -c ${name} -l roles -d 'List available roles'
-complete -c ${name} -s T -l template -d 'Template name from templates directory' -x
-complete -c ${name} -l templates -d 'List available templates'
-complete -c ${name} -s f -l file -d 'Include file contents in prompt (repeatable)' -r -F
-complete -c ${name} -s i -l image -d 'Include image file (repeatable)' -r -F
-complete -c ${name} -s j -l json -d 'Output full JSON response object'
-complete -c ${name} -l schema -d 'Validate model output against a JSON Schema file' -r -F
-complete -c ${name} -s F -l format -d 'Output format (json, yaml, csv, text)' -x -a 'json yaml csv text'
-complete -c ${name} -l no-stream -d 'Wait for full response, then print'
-complete -c ${name} -l no-cache -d 'Disable response caching'
-complete -c ${name} -s t -l temperature -d 'Sampling temperature (${APP.temperature.min}-${APP.temperature.max})' -x
-complete -c ${name} -l max-output-tokens -d 'Maximum tokens to generate' -x
-complete -c ${name} -s c -l config -d 'Path to config directory' -x -a '(__fish_complete_directories)'
-complete -c ${name} -l cost -d 'Show token usage and cost after response'
-complete -c ${name} -l stats -d 'Print token counts and timing to stderr'
-complete -c ${name} -l markdown -d 'Render response as formatted markdown'
-complete -c ${name} -l chat -d 'Start interactive chat mode'
-complete -c ${name} -s C -l session -d 'Session name for conversation continuity' -x
-complete -c ${name} -s B -l budget -d 'Max dollar budget per request' -x
-complete -c ${name} -l providers -d 'List supported providers'
-complete -c ${name} -l completions -d 'Generate shell completions' -x -a '${shells}'
-complete -c ${name} -l retries -d 'Number of retries on rate limit or transient errors' -x
-complete -c ${name} -l tools -d 'Path to tools configuration file (JSON)' -r -F
-complete -c ${name} -l agent -d 'Run a bounded MCP tool loop'
-complete -c ${name} -l agent-tools -d 'Authorized MCP tool names' -r
-complete -c ${name} -l agent-steps -d 'Maximum agent model calls' -r
-complete -c ${name} -l mcp -d 'Path to MCP server configuration file (JSON)' -r -F
-complete -c ${name} -l chain -d 'Path to chain config JSON file' -r -F
-complete -c ${name} -s v -l verbose -d 'Show config/provider diagnostics and intermediate chain outputs on stderr'
-complete -c ${name} -s P -l plugins -d 'Path to plugins configuration file (JSON)' -r -F
-complete -c ${name} -s D -l diff -d 'Compare models (comma-separated)' -x
-complete -c ${name} -l no-update-check -d 'Disable update notifications'
-complete -c ${name} -s V -l version -d 'Print version'
-complete -c ${name} -s h -l help -d 'Print help'
+${flagLines}
 
 # Reuse the same completions for the short command.
 complete -c ai -w ${name}`;
