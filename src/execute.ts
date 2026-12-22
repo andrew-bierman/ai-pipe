@@ -62,6 +62,14 @@ export const JsonOutputSchema = z.object({
     .optional(),
   reasoning: z.string().nullish(),
   providerMetadata: z.record(z.string(), z.unknown()).optional(),
+  response: z
+    .object({
+      id: z.string().optional(),
+      modelId: z.string().optional(),
+      headers: z.record(z.string(), z.string()).optional(),
+      body: z.unknown().optional(),
+    })
+    .optional(),
 });
 
 /** The structured JSON output type for `--json` mode. */
@@ -97,8 +105,19 @@ export function buildJsonOutput(
     sources?: AnySource[];
     reasoningText?: string | undefined | null;
     providerMetadata?: Record<string, unknown> | undefined;
+    response?: {
+      id?: string;
+      modelId?: string;
+      headers?: Record<string, string>;
+      body?: unknown;
+    };
   },
-  opts: { modelString: string; text?: string; usage?: JsonOutput["usage"] },
+  opts: {
+    modelString: string;
+    text?: string;
+    usage?: JsonOutput["usage"];
+    raw?: boolean;
+  },
 ): JsonOutput {
   const output: JsonOutput = {
     text: opts.text ?? result.text,
@@ -114,6 +133,17 @@ export function buildJsonOutput(
     Object.keys(result.providerMetadata).length > 0
   )
     output.providerMetadata = result.providerMetadata;
+  if (opts.raw && result.response) {
+    const response: NonNullable<JsonOutput["response"]> = {};
+    if (result.response.id !== undefined) response.id = result.response.id;
+    if (result.response.modelId !== undefined)
+      response.modelId = result.response.modelId;
+    if (result.response.headers !== undefined)
+      response.headers = result.response.headers;
+    if (result.response.body !== undefined)
+      response.body = result.response.body;
+    if (Object.keys(response).length > 0) output.response = response;
+  }
   return output;
 }
 
@@ -138,6 +168,7 @@ export interface ExecutePromptParams {
   maxOutputTokens: number | undefined;
   stream: boolean;
   json: boolean;
+  raw?: boolean;
   format?: OutputFormat;
   markdown: boolean;
   showCost: boolean;
@@ -179,6 +210,7 @@ export async function executePrompt(
     maxOutputTokens,
     stream,
     json,
+    raw = false,
     format,
     markdown,
     showCost,
@@ -244,7 +276,7 @@ export async function executePrompt(
       ? { ...baseOptions, messages }
       : { ...baseOptions, system, prompt: prompt ?? "" };
 
-  if (agent || structuredOutput || json || format || !stream) {
+  if (agent || structuredOutput || json || raw || format || !stream) {
     const startedAt = performance.now();
     const result = agent
       ? await new ToolLoopAgent({
@@ -303,11 +335,12 @@ export async function executePrompt(
       });
       const output = formatOutput(outputData, format);
       process.stdout.write(`${output}\n`);
-    } else if (json) {
+    } else if (json || raw) {
       const output = buildJsonOutput(result, {
         usage,
         modelString,
         text: responseText,
+        raw,
       });
       process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
     } else {

@@ -58,6 +58,12 @@ export const CLI_ARGS = {
     description: "Output full JSON response object",
     default: false,
   },
+  raw: {
+    type: "boolean",
+    description:
+      "Include raw provider response body, headers, and reasoning in JSON output",
+    default: false,
+  },
   schema: {
     type: "string",
     description: "Output validated JSON using a JSON Schema file",

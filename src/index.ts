@@ -957,6 +957,7 @@ async function runAction(
       !sessionName &&
       !structuredOutput &&
       opts.cache &&
+      !opts.raw &&
       (opts.json || opts.format || !opts.stream);
     const cacheKey = useCache
       ? buildCacheKey({
@@ -981,6 +982,7 @@ async function runAction(
       maxOutputTokens,
       stream: opts.stream,
       json: opts.json,
+      raw: opts.raw,
       format: opts.format,
       structuredOutput,
       markdown,
@@ -1099,6 +1101,7 @@ export const mainCommand = defineCommand({
       file: files,
       image: images,
       json: args.json,
+      raw: args.raw,
       schema: args.schema,
       format: args.format,
       stream: args.stream,
