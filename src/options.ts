@@ -18,6 +18,7 @@ export interface CLIOptions {
   file?: string[];
   image?: string[];
   json: boolean;
+  raw?: boolean;
   schema?: string;
   stream: boolean;
   markdown?: boolean;
@@ -57,6 +58,7 @@ export const CLIOptionsSchema = z.object({
   file: z.array(z.string()).optional(),
   image: z.array(z.string()).optional(),
   json: z.boolean(),
+  raw: z.boolean().optional().default(false),
   schema: z.string().min(1).optional(),
   stream: z.boolean(),
   markdown: z.boolean().optional(),
