@@ -146,14 +146,55 @@ export {
 };
 
 /**
+ * Global options parsed by citty and forwarded to the `session` handler.
+ *
+ * citty consumes global flags such as `--format` before the session handler
+ * runs, so they are no longer present in the positional args array.
+ */
+interface SessionCommandOptions {
+  format?: unknown;
+  rawArgs?: string[];
+}
+
+/**
+ * Resolve the export format for `session export`.
+ *
+ * Prefers the raw argv value (so a `--format` flag without a value is
+ * reported instead of silently defaulting), then falls back to citty's
+ * parsed format arg, and finally to the default `json`.
+ */
+function resolveSessionExportFormat(
+  parsedFormat: unknown,
+  rawArgs: string[],
+): string {
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i];
+    if (arg === undefined) continue;
+    if (arg === "--format" || arg === "-F") {
+      return rawArgs[i + 1] ?? "";
+    }
+    if (arg.startsWith("--format=")) {
+      return arg.slice("--format=".length);
+    }
+  }
+  if (typeof parsedFormat === "string") return parsedFormat;
+  if (parsedFormat !== undefined) return String(parsedFormat);
+  return "json";
+}
+
+/**
  * Handle the `session` subcommand and its sub-actions.
  *
  * Routes to: list, export, import, delete.
  * Prints usage information if no valid sub-action is provided.
  *
  * @param args - The remaining arguments after "session".
+ * @param options - Global options parsed by citty (format, raw argv).
  */
-async function handleSessionCommand(args: string[]): Promise<void> {
+async function handleSessionCommand(
+  args: string[],
+  options: SessionCommandOptions = {},
+): Promise<void> {
   const subcommand = args[0];
 
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
@@ -189,11 +230,13 @@ Commands:
       process.exit(1);
     }
     const name = sanitizeSessionName(rawName);
-    // Check for --format flag
-    let format = "json";
-    const formatIdx = args.indexOf("--format");
-    if (formatIdx !== -1 && args[formatIdx + 1] !== undefined) {
-      format = args[formatIdx + 1] as string;
+    const format = resolveSessionExportFormat(
+      options.format,
+      options.rawArgs ?? [],
+    );
+    if (format === "") {
+      console.error('Error: Missing value for --format. Use "json" or "md".');
+      process.exit(1);
     }
     if (format !== "json" && format !== "md") {
       console.error(
@@ -1067,7 +1110,10 @@ export const mainCommand = defineCommand({
       return;
     }
     if (firstArg === "session") {
-      await handleSessionCommand(promptArgs.slice(1));
+      await handleSessionCommand(promptArgs.slice(1), {
+        format: args.format,
+        rawArgs,
+      });
       return;
     }
     if (firstArg === "models") {
