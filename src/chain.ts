@@ -55,7 +55,7 @@ export async function executeChain(options: ChainOptions): Promise<string> {
 
   for (let i = 0; i < options.steps.length; i++) {
     const step = options.steps[i] as ChainStep;
-    const prompt = step.prompt.replace(/\{\{input\}\}/g, currentInput);
+    const prompt = step.prompt.replace(/\{\{input\}\}/g, () => currentInput);
 
     const modelString = step.model
       ? resolveAlias(options.config, step.model)
