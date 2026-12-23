@@ -3,9 +3,12 @@ import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { MockLanguageModelV3 } from "ai/test";
+
 import {
   ChainStepSchema,
   ChainStepsSchema,
+  executeChain,
   loadChainConfig,
 } from "../chain.ts";
 
@@ -211,5 +214,106 @@ describe("{{input}} replacement", () => {
     const prompt = "{{input}} and {{other}}";
     const result = prompt.replace(/\{\{input\}\}/g, "replaced");
     expect(result).toBe("replaced and {{other}}");
+  });
+});
+
+// ── executeChain literal substitution patterns ────────────────────────────
+
+function createStubModel(outputs: string[]): MockLanguageModelV3 {
+  let callIndex = 0;
+  return new MockLanguageModelV3({
+    doGenerate: async () => {
+      const text = outputs[callIndex] ?? "";
+      callIndex++;
+      return {
+        content: [{ type: "text", text }],
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: {
+            total: 1,
+            noCache: 1,
+            cacheRead: undefined,
+            cacheWrite: undefined,
+          },
+          outputTokens: {
+            total: 1,
+            text: 1,
+            reasoning: undefined,
+          },
+        },
+        warnings: [],
+      };
+    },
+  });
+}
+
+function userPromptTexts(model: MockLanguageModelV3): string[] {
+  return model.doGenerateCalls.map((call) => {
+    const userMessage = call.prompt.find((message) => message.role === "user");
+    if (!userMessage) {
+      return "";
+    }
+    return userMessage.content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text)
+      .join("");
+  });
+}
+
+describe("executeChain {{input}} substitution patterns", () => {
+  const patterns = ["$$", "$&", "$'", "$`", "$1"] as const;
+
+  for (const pattern of patterns) {
+    test(`preserves ${pattern} in initialInput on the first step`, async () => {
+      const initialInput = `start ${pattern} end`;
+      const model = createStubModel(["done"]);
+
+      await executeChain({
+        steps: [{ prompt: "Input: {{input}}" }],
+        initialInput,
+        defaultModel: model,
+        defaultModelString: "openai/gpt-4o",
+        config: {},
+      });
+
+      expect(userPromptTexts(model)).toEqual([`Input: ${initialInput}`]);
+    });
+
+    test(`preserves ${pattern} in a previous step output chained into the next step`, async () => {
+      const stepOneOutput = `step one output with ${pattern} intact`;
+      const model = createStubModel([stepOneOutput, "final"]);
+
+      const result = await executeChain({
+        steps: [
+          { prompt: "First: {{input}}" },
+          { prompt: "Second: {{input}}" },
+        ],
+        initialInput: "seed",
+        defaultModel: model,
+        defaultModelString: "openai/gpt-4o",
+        config: {},
+      });
+
+      expect(result).toBe("final");
+      expect(userPromptTexts(model)).toEqual([
+        "First: seed",
+        `Second: ${stepOneOutput}`,
+      ]);
+    });
+  }
+
+  test("preserves all special replacement patterns together", async () => {
+    const input = "Price $$; match $&; before $`; after $'; group $1";
+    const model = createStubModel(["final"]);
+
+    await executeChain({
+      steps: [{ prompt: "Payload: {{input}}" }],
+      initialInput: input,
+      defaultModel: model,
+      defaultModelString: "openai/gpt-4o",
+      config: {},
+    });
+
+    expect(userPromptTexts(model)).toEqual([`Payload: ${input}`]);
   });
 });
