@@ -486,6 +486,11 @@ async function runAction(
   } else if (opts.agentTools !== undefined || opts.agentSteps !== undefined) {
     console.error("Error: --agent-tools and --agent-steps require --agent.");
     process.exit(1);
+  } else if (opts.mcp) {
+    console.error(
+      "Error: --mcp requires --agent. Without --agent, there is no --agent-tools allowlist and every MCP tool would be exposed with execute().",
+    );
+    process.exit(1);
   }
 
   // Handle info flags first
