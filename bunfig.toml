@@ -1,0 +1,3 @@
+[test]
+# Point HOME at a throwaway directory before any src module is imported.
+preload = ["./src/__tests__/preload.ts"]

@@ -46,11 +46,19 @@ describe("writeFileAtomic", () => {
     expect(entries.filter((entry) => entry.includes(".tmp-"))).toEqual([]);
   });
 
+  test("defaults to owner-only files and directories", async () => {
+    const target = join(tempDir, "private", "file.json");
+    await writeFileAtomic(target, "data");
+
+    expect((await stat(target)).mode & 0o777).toBe(0o600);
+    expect((await stat(join(tempDir, "private"))).mode & 0o777).toBe(0o700);
+  });
+
   test("applies the requested file mode", async () => {
     const target = join(tempDir, "secret.json");
-    await writeFileAtomic(target, "secret", { mode: 0o600 });
+    await writeFileAtomic(target, "secret", { mode: 0o640 });
 
     const info = await stat(target);
-    expect(info.mode & 0o777).toBe(0o600);
+    expect(info.mode & 0o777).toBe(0o640);
   });
 });

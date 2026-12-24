@@ -294,7 +294,7 @@ describe("executeChain {{input}} substitution patterns", () => {
         config: {},
       });
 
-      expect(result).toBe("final");
+      expect(result.text).toBe("final");
       expect(userPromptTexts(model)).toEqual([
         "First: seed",
         `Second: ${stepOneOutput}`,

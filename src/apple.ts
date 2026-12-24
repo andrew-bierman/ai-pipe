@@ -7,6 +7,7 @@ import {
   LoadSettingError,
   NoSuchModelError,
   type ProviderV3,
+  type SharedV3Warning,
   UnsupportedFunctionalityError,
 } from "@ai-sdk/provider";
 
@@ -60,7 +61,6 @@ export function appleResponseRequest(options: LanguageModelV3CallOptions): {
 } {
   if (options.tools?.length) unsupported("AI SDK tools");
   if (options.responseFormat?.type === "json") unsupported("JSON schemas");
-  if (options.maxOutputTokens !== undefined) unsupported("max output tokens");
 
   // An explicit model overrides any saved default in the user's fm config.
   const args = ["respond", "--model", "system", "--no-stream"];
@@ -87,6 +87,20 @@ export function appleResponseRequest(options: LanguageModelV3CallOptions): {
       ? transcript[0].text
       : transcript.map(({ role, text }) => `${role}: ${text}`).join("\n\n");
   return { args, input };
+}
+
+/** Settings fm cannot honor but that do not prevent a response. */
+export function appleWarnings(
+  options: Pick<LanguageModelV3CallOptions, "maxOutputTokens" | "temperature">,
+): SharedV3Warning[] {
+  const warnings: SharedV3Warning[] = [];
+  if (options.temperature !== undefined && options.temperature !== 0) {
+    warnings.push({ type: "unsupported", feature: "nonzero temperature" });
+  }
+  if (options.maxOutputTokens !== undefined) {
+    warnings.push({ type: "unsupported", feature: "maxOutputTokens" });
+  }
+  return warnings;
 }
 
 export function createAppleModel(modelId: string): LanguageModelV3 {
@@ -127,10 +141,7 @@ export function createAppleModel(modelId: string): LanguageModelV3 {
           reasoning: undefined,
         },
       },
-      warnings:
-        options.temperature !== undefined && options.temperature !== 0
-          ? [{ type: "unsupported", feature: "nonzero temperature" }]
-          : [],
+      warnings: appleWarnings(options),
     };
   }
 

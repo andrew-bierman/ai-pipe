@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import { APP } from "./constants.ts";
 import {
+  acceptsConfigApiKey,
   CustomProvidersSchema,
   ProviderIdSchema,
   parseModel,
@@ -59,6 +60,37 @@ export const ProviderConfigSchema = z.object({
 /** Type for a single provider's config overrides. */
 export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
 
+/** Follow an alias to its final target. Throws if the aliases form a cycle. */
+function followAlias(aliases: Record<string, string>, name: string): string {
+  const visited = [name];
+  let current = name;
+  while (Object.hasOwn(aliases, current)) {
+    const next = aliases[current] as string;
+    if (next === current) break; // An identity alias is harmless
+    if (visited.includes(next)) {
+      throw new Error(
+        `Model aliases form a cycle: ${[...visited, next].join(" -> ")}`,
+      );
+    }
+    visited.push(next);
+    current = next;
+  }
+  return current;
+}
+
+const AliasesSchema = z
+  .record(z.string(), z.string())
+  .superRefine((aliases, ctx) => {
+    for (const name of Object.keys(aliases)) {
+      try {
+        followAlias(aliases, name);
+      } catch (err: unknown) {
+        ctx.addIssue({ code: "custom", message: (err as Error).message });
+        return;
+      }
+    }
+  });
+
 /**
  * Zod schema for `config.json`.
  *
@@ -78,7 +110,7 @@ export const ConfigSchema = z.object({
   generation: GenerationSettingsSchema.optional(),
   providers: z.record(z.string(), ProviderConfigSchema).optional(),
   customProviders: CustomProvidersSchema.optional(),
-  aliases: z.record(z.string(), z.string()).optional(),
+  aliases: AliasesSchema.optional(),
 });
 
 /**
@@ -138,20 +170,27 @@ export function getGenerationSettings(
 }
 
 /**
- * Resolve a model alias to its full model string.
+ * Resolve a model alias or bare provider name to its full model string.
  *
- * Looks up `modelString` in the config's `aliases` map. If found, returns
- * the target model string. Otherwise returns the input unchanged.
+ * Aliases may point to other aliases. If the result is exactly the name of a
+ * provider with `providers.<name>.model` configured, that model is used.
+ * Anything else is returned unchanged.
  *
  * @param config - The loaded application config.
  * @param modelString - The model string (possibly an alias) to resolve.
  * @returns The resolved model string.
+ * @throws If the aliases form a cycle.
  */
 export function resolveAlias(config: Config, modelString: string): string {
-  const aliases = config.aliases;
-  return aliases && Object.hasOwn(aliases, modelString)
-    ? (aliases[modelString] ?? modelString)
-    : modelString;
+  const resolved = followAlias(config.aliases ?? {}, modelString);
+  const providers = config.providers ?? {};
+  const providerModel = Object.hasOwn(providers, resolved)
+    ? providers[resolved]?.model
+    : undefined;
+  if (!providerModel) return resolved;
+  return providerModel.startsWith(`${resolved}/`)
+    ? providerModel
+    : `${resolved}/${providerModel}`;
 }
 
 const HOME_DIR = Bun.env.HOME ?? Bun.env.USERPROFILE ?? "";
@@ -412,8 +451,9 @@ function parseConfigText(path: string, text: string): unknown {
  *   error naming the file path, the problem, and (for schema errors) each
  *   invalid field.
  * - A present `apiKeys.json` with invalid JSON or an invalid schema throws as
- *   well. Unknown provider keys are skipped with a warning and only the valid
- *   keys are merged into the config.
+ *   well. Unknown provider keys, and entries for providers that need more than
+ *   one credential, are skipped with a warning and only the valid keys are
+ *   merged into the config.
  *
  * @param configDir - Optional path to the config directory. Defaults to `~/.ai-pipe/`.
  * @returns The merged configuration object.
@@ -478,17 +518,25 @@ export async function loadConfig(configDir?: string): Promise<Config> {
 
     const validKeys: Record<string, string> = {};
     const unknownKeys: string[] = [];
+    const multiCredentialKeys: string[] = [];
     for (const [key, value] of Object.entries(parsedKeys.data)) {
-      if (ProviderIdSchema.safeParse(key).success) {
-        validKeys[key] = value;
-      } else {
+      if (!ProviderIdSchema.safeParse(key).success) {
         unknownKeys.push(key);
+      } else if (!acceptsConfigApiKey(key)) {
+        multiCredentialKeys.push(key);
+      } else {
+        validKeys[key] = value;
       }
     }
     if (unknownKeys.length > 0) {
       const plural = unknownKeys.length === 1 ? "key" : "keys";
       console.warn(
         `Warning: Ignoring unknown provider ${plural} in ${apiKeysPath}: ${unknownKeys.join(", ")}`,
+      );
+    }
+    if (multiCredentialKeys.length > 0) {
+      console.warn(
+        `Warning: Ignoring ${multiCredentialKeys.join(", ")} in ${apiKeysPath}: these credentials must be set with environment variables. Run "ai-pipe --providers" to see which ones.`,
       );
     }
     if (Object.keys(validKeys).length > 0) {

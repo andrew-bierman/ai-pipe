@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import type { JsonOutput } from "../execute.ts";
 import { formatOutput, OutputFormatSchema } from "../formats.ts";
-import type { JsonOutput } from "../index.ts";
 
 // ── Shared test data ─────────────────────────────────────────────────
 
@@ -85,12 +85,18 @@ describe("formatOutput with yaml format", () => {
     expect(result).toContain("finishReason: stop");
   });
 
-  test("uses block scalar for multi-line text", () => {
-    const result = formatOutput(multiLineData, "yaml");
-    expect(result).toContain("text: |");
-    expect(result).toContain("  line one");
-    expect(result).toContain("  line two");
-    expect(result).toContain("  line three");
+  test.each([
+    "42",
+    "- item",
+    "true",
+    "line one\nline two",
+    "  indented first line\nsecond",
+    "key: value # comment",
+    'back\\slash "quoted"\ttab\r\n',
+    "",
+  ])("round-trips %j through a YAML parser", (text) => {
+    const result = formatOutput({ ...sampleData, text }, "yaml");
+    expect(Bun.YAML.parse(result)).toEqual({ ...sampleData, text });
   });
 
   test("handles empty usage fields with null", () => {

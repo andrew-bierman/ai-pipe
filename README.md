@@ -12,7 +12,7 @@ A powerful CLI for calling LLMs from the terminal. Text in, text out. Built on t
 
 ## ✨ Features
 
-- 🤖 **20+ AI Providers** — OpenAI, Anthropic, Google, Perplexity, xAI, Mistral, Groq, DeepSeek, Cohere, Fireworks, OpenRouter, Azure AI, Together AI, Amazon Bedrock, Google Vertex AI, Ollama, Hugging Face, DeepInfra, Cerebras, Luma, fal.ai, Replicate
+- 🤖 **20+ AI Providers** — OpenAI, Anthropic, Google, Perplexity, xAI, Mistral, Groq, DeepSeek, Cohere, Fireworks, OpenRouter, Azure AI, Together AI, Amazon Bedrock, Google Vertex AI, Ollama, Hugging Face, DeepInfra, Cerebras, Vercel AI Gateway
 - 🖥️ **Local Models** — Apple Intelligence, LM Studio, Ollama, and OpenAI-compatible model servers
 - 📡 **Streaming by Default** — tokens print as they arrive
 - 🔄 **Pipe-friendly** — reads from stdin, writes to stdout, errors to stderr
@@ -110,7 +110,7 @@ AI_PIPE_LOCAL_BASE_URL=http://127.0.0.1:8080/v1 \
 
 See [local provider configuration](docs/providers.md#local-models) for custom endpoints and authentication.
 
-Apple Intelligence uses Apple's on-device Foundation Models framework on supported Macs. To call it from ai-pipe, run a compatible HTTP adapter on that Mac and register its endpoint as a [custom provider](docs/providers.md#custom-providers). ai-pipe does not include that adapter. [Apple Foundation Models](https://developer.apple.com/documentation/foundationmodels/systemlanguagemodel)
+Apple Intelligence support is built in on Macs with macOS 27. Use `apple/on-device`, with no adapter or API key. See [Apple Intelligence](#apple-intelligence).
 
 ### Cloud providers
 
@@ -132,11 +132,16 @@ export AZURE_AI_API_KEY="..."
 # Together AI
 export TOGETHERAI_API_KEY="..."
 
-# AWS (for Bedrock)
+# Amazon Bedrock: a region, plus a bearer token or an access key pair
+export AWS_REGION="us-east-1"
+export AWS_BEARER_TOKEN_BEDROCK="..."
+# or
 export AWS_ACCESS_KEY_ID="..."
 export AWS_SECRET_ACCESS_KEY="..."
 
-# Google Vertex AI
+# Google Vertex AI: an API key, or a project and location
+export GOOGLE_VERTEX_API_KEY="..."
+# or
 export GOOGLE_VERTEX_PROJECT="my-project"
 export GOOGLE_VERTEX_LOCATION="us-central1"
 
@@ -148,15 +153,14 @@ export FIREWORKS_API_KEY="fw_..."
 
 # Cerebras
 export CEREBRAS_API_KEY="..."
+```
 
-# Luma
-export LUMA_API_KEY="..."
+### Loading an env file
 
-# fal.ai
-export FAL_API_KEY="..."
+ai-pipe does not read `.env` or `bunfig.toml` from the current directory, because an untrusted repository could use them to redirect your prompts and API keys. Name the file when you want one loaded:
 
-# Replicate
-export REPLICATE_API_TOKEN="r8_..."
+```bash
+ai-pipe --env-file .env "hello"
 ```
 
 > 💡 **Tip:** Run `ai-pipe --providers` to see provider configuration status.
@@ -203,15 +207,25 @@ ai-pipe -t 1.5 "write a creative story"
 # Limit output length
 ai-pipe --max-output-tokens 100 "explain quantum computing"
 
-# Set a budget of $0.05 per request
+# Warn when a request costs more than $0.05
 ai-pipe --budget 0.05 "explain quantum computing"
 
-# Budget in chat mode tracks cumulative cost
+# In chat, the budget covers the whole session, including after /clear
 ai-pipe --chat --budget 1.00
 
 # Retry up to 3 times on rate limits or transient errors
 ai-pipe --retries 3 "explain recursion"
 ```
+
+How `--budget` acts depends on the mode:
+
+- **Agent loops** stop before the next model call once estimated spending passes the budget.
+- **Single prompts** make one call, so ai-pipe can only warn on stderr after it finishes.
+- **Chat** asks whether to continue once the session total passes the budget.
+
+ai-pipe rejects `--budget` for models whose price it does not know.
+
+An incomplete response exits with status 1 and is not saved to the session. ai-pipe warns on stderr when a response was cut off by the token limit or a content filter. Terminal escape sequences in model output are removed when writing to a terminal and left unchanged in pipes and files.
 
 ### Interactive chat
 
@@ -303,8 +317,8 @@ Models are queried in parallel for speed. Each result shows the model name, resp
 | OpenRouter | `OPENROUTER_API_KEY` | `openrouter/openrouter` |
 | Azure | `AZURE_AI_API_KEY` | `azure/azure-model-id` |
 | TogetherAI | `TOGETHERAI_API_KEY` | `togetherai/meta-llama/Llama-3.3-70b-Instruct` |
-| Bedrock | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | `bedrock/anthropic.claude-sonnet-4-2025-02-19` |
-| Vertex | `GOOGLE_VERTEX_PROJECT`, `GOOGLE_VERTEX_LOCATION` | `vertex/google/cloud/llama-3.1` |
+| Bedrock | `AWS_REGION`, and `AWS_BEARER_TOKEN_BEDROCK` or `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` | `bedrock/anthropic.claude-sonnet-4-2025-02-19` |
+| Vertex | `GOOGLE_VERTEX_API_KEY`, or `GOOGLE_VERTEX_PROJECT` + `GOOGLE_VERTEX_LOCATION` | `vertex/google/cloud/llama-3.1` |
 | Apple Intelligence | macOS 27 with Apple Intelligence enabled | `apple/on-device` |
 | Ollama | Optional `OLLAMA_HOST` | `ollama/llama3` |
 | LM Studio | Optional `LM_STUDIO_BASE_URL`, `LM_STUDIO_API_KEY` | `lmstudio/<model-id>` |
@@ -312,9 +326,7 @@ Models are queried in parallel for speed. Each result shows the model name, resp
 | HuggingFace | `HF_TOKEN` | `huggingface/meta-llama/Llama-3.3-70b-Instruct` |
 | DeepInfra | `DEEPINFRA_API_KEY` | `deepinfra/meta-llama/Llama-3.3-70b-Instruct` |
 | Cerebras | `CEREBRAS_API_KEY` | `cerebras/llama3.1-8b` |
-| Luma | `LUMA_API_KEY` | `luma/photon-1` |
-| fal.ai | `FAL_API_KEY` | `fal/fal-ai/fast-sdxl` |
-| Replicate | `REPLICATE_API_TOKEN` | `replicate/meta/llama-2-70b-chat` |
+| Vercel AI Gateway | `AI_GATEWAY_API_KEY` | `gateway/openai/gpt-4o` |
 
 ## ⚙️ Configuration
 
@@ -350,6 +362,8 @@ Use a custom config directory with `-c`:
 ai-pipe -c ./my-config-dir "hello"
 ```
 
+The directory also supplies roles and templates, and `ai-pipe -c <dir> config ...` reads and writes the files there.
+
 > 🔧 **Note:** CLI flags always override config values.
 
 ### Model Aliases
@@ -379,7 +393,9 @@ ai-pipe -m gpt "explain monads"       # expands to openai/gpt-4o
 ai-pipe -m gemini "summarize this"    # expands to google/gemini-2.5-flash
 ```
 
-The `model` field in config also resolves aliases, so setting `"model": "claude"` uses `anthropic/claude-sonnet-4-5` as the default.
+The `model` field in config also resolves aliases, so setting `"model": "claude"` uses `anthropic/claude-sonnet-4-5` as the default. An alias can point to another alias. A cycle is an error.
+
+Set `providers.<id>.model` to choose a default model per provider, then pass just the provider name, as in `ai-pipe -m anthropic "hello"`.
 
 ### Custom Providers
 
@@ -423,7 +439,7 @@ ai-pipe --completions fish > ~/.config/fish/completions/ai-pipe.fish
 
 ### Prompt Templates
 
-Save reusable prompt snippets in `~/.ai-pipe/templates/` as `.md` files. Templates can contain `{{input}}` placeholders that get replaced with your prompt text.
+Save reusable prompt snippets in `~/.ai-pipe/templates/` as `.md` files. Templates can contain `{{input}}` placeholders that get replaced with your prompt text. If a template has no `{{input}}`, your input is added after it.
 
 ```bash
 # Create a template
@@ -576,6 +592,8 @@ ai-pipe session import my-chat backup.json --force
 ai-pipe session delete my-chat
 ```
 
+If another process changes a session while a request is running, ai-pipe reports an error instead of overwriting the other turn.
+
 ## 🔗 Chain Mode
 
 Chain multiple LLM calls where the output of one becomes the input to the next. Create a chain config JSON file defining the steps:
@@ -607,6 +625,8 @@ ai-pipe --chain chain.json --json "Hello world"
 ai-pipe --chain chain.json --markdown "Hello world"
 ```
 
+`--json` reports token usage summed across all steps.
+
 > **Note:** Chain mode is always non-streaming. Each step needs the full output before the next step can begin.
 
 ## 🛠️ Command Options
@@ -624,6 +644,8 @@ Commands:
   session export <name>        Export a session (--format json|md)
   session import <name> [file] Import a session (add --force to overwrite)
   session delete <name>        Delete a session
+  models [provider]            List model IDs (--detect probes local servers)
+  cache clear                  Remove cached responses
 
 Options:
   -m, --model <model>          Model in provider/model-id format
@@ -637,11 +659,11 @@ Options:
       --agent-tools <names>    Comma-separated tool execution allowlist
       --agent-steps <count>    Maximum model calls (2–20, default 5)
   --no-stream                  Wait for full response, then print
-  --markdown                   Render markdown output
-  --cost                       Show estimated cost of the request
+  --markdown                   Render markdown output (--no-markdown for plain text in chat)
   -t, --temperature <n>        Sampling temperature (0-2)
   --max-output-tokens <n>      Maximum tokens to generate
   -c, --config <path>          Path to config directory
+  --env-file <path>            Load environment variables from a file
   -C, --session <name>         Session name for conversation history
   --providers                  List supported providers and their API key status
   --roles                      List available roles from ~/.ai-pipe/roles/
@@ -649,18 +671,20 @@ Options:
   -T, --template <name>        Use a prompt template from ~/.ai-pipe/templates/
   --templates                  List available templates
   --cost                       Show estimated token costs
-  -B, --budget <amount>        Max dollar budget per request (cumulative in chat)
+  -B, --budget <amount>        Dollar budget (stops agent loops, warns otherwise)
   --retries <n>                Retry on rate limit or transient errors (0=none)
   -D, --diff <models>           Compare models (comma-separated)
   --tools <path>               Load tool definitions from JSON config
   --chain <path>               Path to chain config JSON for multi-step LLM calls
-  -v, --verbose                Show intermediate chain outputs on stderr
+  -v, --verbose                Show diagnostics and intermediate chain outputs on stderr
   -P, --plugins <path>         Load plugins from JSON config
   --no-cache                   Disable response caching
   --no-update-check            Disable update version check
   -V, --version                Print version
   -h, --help                   Print help
 ```
+
+Unknown flags and flags that the selected mode does not support are errors. See the [API reference](docs/api.md#unsupported-combinations).
 
 ## 📦 Building & Distribution
 
@@ -687,7 +711,7 @@ Binaries are output to `dist/`.
 bun install
 
 # Run tests
-bun test              # 808 tests across 24 files
+bun test
 
 # Type checking
 bun run typecheck     # TypeScript type checking

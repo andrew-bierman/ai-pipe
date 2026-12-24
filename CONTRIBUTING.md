@@ -4,7 +4,7 @@ Thanks for your interest in contributing to `ai-pipe`. This guide covers how to 
 
 ## Prerequisites
 
-- [Bun](https://bun.sh/) v1.3.8 or later
+- [Bun](https://bun.sh/) v1.4.4 or later
 - Node.js 22 or later (for TypeScript type checking)
 - Git
 
@@ -83,36 +83,36 @@ The codebase is organized into focused modules under `src/`:
 
 ```
 src/
-├── index.ts          # CLI entrypoint and main run() function
-├── constants.ts      # App-wide constants (name, defaults, schemas)
-├── provider.ts       # Provider registry, model resolution, env var checks
-├── config.ts         # Config loading (config.json, apiKeys.json, roles)
+├── index.ts          # citty command, subcommand routing, mode dispatch
+├── cli-meta.ts       # Flag and subcommand definitions
+├── options.ts        # Option validation and config merging
+├── execute.ts        # Single prompts and agent loops
+├── chat.ts           # Interactive chat (chat-tui.ts draws it)
+├── chain.ts          # --chain
+├── diff.ts           # --diff
+├── provider.ts       # Provider registry, model resolution, credential checks
+├── config.ts         # config.json, apiKeys.json, roles, aliases
+├── session.ts        # Saved conversation history
 ├── cost.ts           # Pricing data and cost calculation
 ├── completions.ts    # Shell completion generators (bash, zsh, fish)
-├── markdown.ts       # Terminal markdown renderer (ANSI codes)
-└── __tests__/        # Test files (one per module)
-    ├── cli.test.ts
-    ├── completions.test.ts
-    ├── config.test.ts
-    ├── constants.test.ts
-    ├── cost.test.ts
-    ├── index.test.ts
-    ├── markdown.test.ts
-    ├── provider.test.ts
-    └── sdk-compat.test.ts
+└── __tests__/        # Tests, usually one file per module
 ```
 
 ### Module Responsibilities
 
 | File | What It Does |
 |------|-------------|
-| **index.ts** | Defines CLI options with Commander.js, parses arguments, reads stdin/files/images, assembles prompts, calls the Vercel AI SDK (`generateText` / `streamText`), manages session history, and handles JSON output. |
+| **index.ts** | Defines the [citty](https://github.com/unjs/citty) command, routes subcommands, and dispatches to the selected mode. |
+| **cli-meta.ts** | Declares every flag (`CLI_ARGS`) and subcommand (`CLI_SUBCOMMANDS`). Parsing, help, and shell completions all read from here. |
+| **options.ts** | Validates parsed flags with Zod and merges them with config values. |
+| **execute.ts** | Calls the Vercel AI SDK for single prompts and agent loops, then writes output, cost, and session history. |
+| **chat.ts**, **chain.ts**, **diff.ts** | Implement `--chat`, `--chain`, and `--diff`. |
 | **constants.ts** | Exports `APP` -- the single source of truth for the app name (`ai-pipe`), default model (`openai/gpt-4o`), config directory name (`.ai-pipe`), temperature range, and supported shells. |
-| **provider.ts** | Creates the Vercel AI SDK provider registry with all 18 providers. Exports `SUPPORTED_PROVIDERS`, `PROVIDER_ENV_VARS`, model string parsing, `resolveModel()`, and `printProviders()`. |
-| **config.ts** | Loads `config.json` and `apiKeys.json` from the config directory. Handles role loading from `~/.ai-pipe/roles/*.md` and listing available roles. All file I/O uses `Bun.file()`. |
+| **provider.ts** | Creates the Vercel AI SDK provider registry. Exports `SUPPORTED_PROVIDERS`, `PROVIDER_ENV_VARS`, model string parsing, `resolveModel()`, and `printProviders()`. |
+| **config.ts** | Loads `config.json` and `apiKeys.json` from the config directory. Handles role loading from `roles/*.md` and listing available roles. All file I/O uses `Bun.file()`. |
 | **cost.ts** | Contains pricing data for all providers and models. Exports `calculateCost()` and `formatCost()` for the `--cost` flag. Prices are per 1M tokens. |
 | **completions.ts** | Generates shell completion scripts for bash, zsh, and fish. Used by the `--completions` flag. |
-| **markdown.ts** | Provides terminal markdown rendering used by the `--markdown` flag. Uses `Bun.markdown.render()` to convert markdown to ANSI-formatted output with headings, code blocks, lists, tables, links, and more. |
+| **markdown.ts** | Provides terminal markdown rendering used by the `--markdown` flag. Uses Bun's native Markdown renderer to convert markdown to ANSI-formatted output with headings, code blocks, lists, tables, links, and more. |
 
 ### Data Flow
 
@@ -120,7 +120,7 @@ src/
 User Input (args + stdin + files)
         │
         ▼
-   CLI Parsing (Commander.js + Zod validation)
+   CLI Parsing (citty + Zod validation)
         │
         ▼
    Config Loading (~/.ai-pipe/config.json + apiKeys.json)
@@ -149,7 +149,7 @@ User Input (args + stdin + files)
 | Library | Purpose |
 |---------|---------|
 | [ai](https://sdk.vercel.ai/) (Vercel AI SDK) | Unified interface for all AI providers |
-| [commander](https://github.com/tj/commander.js) | CLI argument parsing |
+| [citty](https://github.com/unjs/citty) | CLI argument parsing |
 | [zod](https://zod.dev/) | Schema validation for options, config, and history |
 
 ## Making Changes
@@ -158,18 +158,16 @@ User Input (args + stdin + files)
 
 1. Install the AI SDK adapter: `bun add @ai-sdk/newprovider`
 2. Add the import and registry entry in `src/provider.ts`
-3. Add the provider to `SUPPORTED_PROVIDERS`
-4. Add env var(s) to `PROVIDER_ENV_VARS`
-5. Add pricing data in `src/cost.ts`
-6. Add tests in `src/__tests__/provider.test.ts`
+3. Add its credentials to the environment variable tables in `src/provider.ts` (`SUPPORTED_PROVIDERS` comes from the registry)
+4. Add its label in `src/init.ts` and pricing in `src/cost.ts`
+5. Add tests in `src/__tests__/provider.test.ts`
 
 ### Adding a New CLI Flag
 
-1. Add the option to the `CLIOptions` interface and `CLIOptionsSchema` in `src/index.ts`
-2. Add the Commander.js `.option()` call in `setupCLI()`
-3. Handle the flag in the `run()` function
-4. Update shell completions in `src/completions.ts`
-5. Add tests in `src/__tests__/cli.test.ts`
+1. Declare the flag in `CLI_ARGS` in `src/cli-meta.ts`. Help and shell completions pick it up from there.
+2. Add it to `CLIOptionsSchema` in `src/options.ts` and map it in `src/index.ts`
+3. Handle it in each mode, or reject it in modes that do not support it
+4. Add tests in `src/__tests__/`
 
 ### Adding a New Role
 

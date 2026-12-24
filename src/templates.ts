@@ -80,9 +80,25 @@ export function applyTemplate(
   variables: Record<string, string>,
 ): string {
   return template.replace(/\{\{(\w+)\}\}/g, (match, key: string) => {
-    if (key in variables) {
+    if (Object.hasOwn(variables, key)) {
       return variables[key] as string;
     }
     return match;
   });
+}
+
+/**
+ * Render a prompt template with the user's input.
+ *
+ * A template without an `{{input}}` placeholder gets the input appended, so
+ * the user's prompt is never silently dropped.
+ *
+ * @param template - The template content.
+ * @param input - The user's prompt text (may be empty).
+ * @returns The final prompt.
+ */
+export function renderPromptTemplate(template: string, input: string): string {
+  const rendered = applyTemplate(template, { input });
+  if (!input || template.includes("{{input}}")) return rendered;
+  return `${rendered.trimEnd()}\n\n${input}`;
 }

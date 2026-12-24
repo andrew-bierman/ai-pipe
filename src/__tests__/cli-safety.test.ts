@@ -194,7 +194,7 @@ describe("CLI: session import and corrupt session files", () => {
     ]);
 
     expect(exitCode).toBe(1);
-    expect(stderr).toContain("Invalid session file");
+    expect(stderr).toContain("Invalid session history file");
     expect(stderr).toContain(sessionPath);
   });
 });

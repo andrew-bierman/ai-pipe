@@ -4,6 +4,7 @@ import {
   type LanguageModel,
   type ModelMessage,
   RetryError,
+  type StopCondition,
   stepCountIs,
   streamText,
   type TextPart,
@@ -12,6 +13,7 @@ import {
 } from "ai";
 import { z } from "zod";
 import { getCachedResponse, setCachedResponse } from "./cache.ts";
+import { checkCompletion } from "./completion.ts";
 import type { GenerationSettings } from "./config.ts";
 import {
   calculateCost,
@@ -25,6 +27,7 @@ import { renderMarkdown } from "./markdown.ts";
 import { getProviderConfigEnvVar, ProviderIdSchema } from "./provider.ts";
 import { printResponseStats } from "./stats.ts";
 import type { StructuredOutput } from "./structured-output.ts";
+import { createTerminalFilter, sanitizeForTerminal } from "./terminal.ts";
 
 /**
  * Zod schema for the structured JSON output emitted with `--json`.
@@ -240,12 +243,47 @@ export interface ExecutePromptParams {
   cacheKey?: string | null;
   /** If provided, tools available for the model to call */
   tools?: Record<string, unknown>;
-  /** If provided, warn when cost exceeds this budget (in USD) */
+  /** Budget in USD. Stops an agent between steps; otherwise only warns. */
   budget?: number;
   generation?: GenerationSettings;
   agent?: { tools: ToolSet; steps: number };
   /** Optional transform applied to response text before output (plugin afterResponse) */
   afterResponseTransform?: (text: string, usage?: UsageInfo) => Promise<string>;
+  abortSignal?: AbortSignal;
+}
+
+/** Write model output, stripping control sequences when stdout is a terminal. */
+function writeOutput(text: string): void {
+  process.stdout.write(sanitizeForTerminal(text));
+}
+
+/** Render model output as Markdown without passing through its own escapes. */
+function writeMarkdown(text: string): void {
+  process.stdout.write(renderMarkdown(sanitizeForTerminal(text)));
+}
+
+/** Add a completed turn to the session, unless the reply was empty. */
+async function saveTurn(
+  session: NonNullable<ExecutePromptParams["session"]>,
+  text: string,
+): Promise<void> {
+  if (!text.trim()) {
+    console.error(
+      "Warning: The model returned an empty response. This turn was not saved.",
+    );
+    return;
+  }
+  session.messages.push({ role: "assistant", content: text });
+  await session.saveHistory(session.name, session.messages);
+}
+
+/** Total cost of the given usage, or undefined when the price is unknown. */
+function getTotalCost(
+  modelString: string,
+  usage: UsageInfo,
+): number | undefined {
+  const { provider, modelId } = parseModelString(modelString);
+  return calculateCost({ provider, modelId, usage })?.totalCost;
 }
 
 /**
@@ -280,6 +318,7 @@ export async function executePrompt(
     generation,
     agent,
     afterResponseTransform,
+    abortSignal,
   } = params;
 
   // Check cache before making API call (only for non-session, non-streaming)
@@ -299,7 +338,7 @@ export async function executePrompt(
           finishReason: cached.finishReason,
         };
         const output = formatOutput(outputData, format);
-        process.stdout.write(`${output}\n`);
+        writeOutput(`${output}\n`);
       } else if (json) {
         const output: JsonOutput = {
           text: cachedText,
@@ -307,14 +346,14 @@ export async function executePrompt(
           usage: cached.usage,
           finishReason: cached.finishReason,
         };
-        process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
+        writeOutput(`${JSON.stringify(output, null, 2)}\n`);
+      } else if (markdown) {
+        writeMarkdown(cachedText);
       } else {
-        const text = markdown ? renderMarkdown(cachedText) : `${cachedText}\n`;
-        process.stdout.write(text);
+        writeOutput(`${cachedText}\n`);
       }
       if (showStats) console.error("Stats: cache hit");
-      displayCostIfEnabled({ usage: cached.usage, modelString, showCost });
-      checkBudget({ usage: cached.usage, modelString, budget });
+      if (showCost) console.error("\n💰 Cost: $0.0000 (cache hit)");
       return;
     }
   }
@@ -326,6 +365,7 @@ export async function executePrompt(
     model,
     temperature,
     maxOutputTokens,
+    abortSignal,
     ...(structuredOutput ? { output: structuredOutput.output } : {}),
     ...(tools
       ? { tools: tools as Parameters<typeof generateText>[0]["tools"] }
@@ -346,28 +386,48 @@ export async function executePrompt(
 
   if (agent || structuredOutput || json || raw || format || !stream) {
     const startedAt = performance.now();
+    let overBudget = false;
+    const budgetReached: StopCondition<ToolSet> = ({ steps }) => {
+      if (budget === undefined) return false;
+      const usage = steps.reduce(
+        (total, step) => ({
+          inputTokens: total.inputTokens + (step.usage.inputTokens ?? 0),
+          outputTokens: total.outputTokens + (step.usage.outputTokens ?? 0),
+        }),
+        { inputTokens: 0, outputTokens: 0 },
+      );
+      overBudget = (getTotalCost(modelString, usage) ?? 0) > budget;
+      return overBudget;
+    };
     const result = agent
       ? await new ToolLoopAgent({
           ...baseOptions,
           instructions: system,
           allowSystemInMessages: true,
           tools: agent.tools,
-          stopWhen: stepCountIs(agent.steps),
+          stopWhen: [stepCountIs(agent.steps), budgetReached],
           timeout:
             typeof generation?.timeout === "number"
               ? generation.timeout
               : { totalMs: 60_000, ...generation?.timeout },
         }).generate(
           effectiveMessages
-            ? { messages: effectiveMessages }
-            : { prompt: prompt ?? "" },
+            ? { messages: effectiveMessages, abortSignal }
+            : { prompt: prompt ?? "", abortSignal },
         )
       : await generateText(callOptions);
     if (agent && result.finishReason === "tool-calls") {
+      if (overBudget) {
+        checkBudget({ usage: result.totalUsage, modelString, budget });
+        throw new Error(
+          "Agent stopped before producing a final answer because it reached the budget.",
+        );
+      }
       throw new Error(
         "Agent stopped before producing a final answer. Check the configured tools and step limit.",
       );
     }
+    checkCompletion(result);
     const usage = agent ? result.totalUsage : result.usage;
     const elapsedMs = performance.now() - startedAt;
 
@@ -377,8 +437,8 @@ export async function executePrompt(
       : result.text;
     const structuredJson = structuredOutput?.serialize(responseText);
 
-    // Store in cache if applicable (failures are non-fatal)
-    if (cacheKey) {
+    // Cache only complete answers. Failures to write are non-fatal.
+    if (cacheKey && result.finishReason === "stop" && result.text.trim()) {
       try {
         await setCachedResponse(cacheKey, {
           text: result.text,
@@ -391,14 +451,8 @@ export async function executePrompt(
       }
     }
 
-    // Save to session history if applicable
-    if (session) {
-      session.messages.push({ role: "assistant", content: responseText });
-      await session.saveHistory(session.name, session.messages);
-    }
-
     if (structuredJson !== undefined) {
-      process.stdout.write(`${structuredJson}\n`);
+      writeOutput(`${structuredJson}\n`);
     } else if (format) {
       const outputData = buildJsonOutput(result, {
         usage,
@@ -406,7 +460,7 @@ export async function executePrompt(
         text: responseText,
       });
       const output = formatOutput(outputData, format);
-      process.stdout.write(`${output}\n`);
+      writeOutput(`${output}\n`);
     } else if (json || raw) {
       const output = buildJsonOutput(result, {
         usage,
@@ -414,14 +468,15 @@ export async function executePrompt(
         text: responseText,
         raw,
       });
-      process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
+      writeOutput(`${JSON.stringify(output, null, 2)}\n`);
     } else {
       const sourcesText = formatSourcesText(result.sources ?? []);
-      const output = markdown
-        ? renderMarkdown(responseText + sourcesText)
-        : `${responseText}${sourcesText}\n`;
-      process.stdout.write(output);
+      if (markdown) writeMarkdown(responseText + sourcesText);
+      else writeOutput(`${responseText}${sourcesText}\n`);
     }
+
+    // Saved after printing, so a failed save never hides a paid answer.
+    if (session) await saveTurn(session, responseText);
 
     if (showStats) printResponseStats({ usage, elapsedMs });
     displayCostIfEnabled({ usage, modelString, showCost });
@@ -444,35 +499,37 @@ export async function executePrompt(
     // Buffer streaming chunks when a plugin must transform the full response,
     // otherwise raw model text would be written before afterResponse runs.
     const shouldBuffer = afterResponseTransform !== undefined;
+    const filter = createTerminalFilter();
     let fullResponse = "";
     for await (const chunk of result.textStream) {
       if (showStats && chunk) firstTextMs ??= performance.now() - startedAt;
-      if (!shouldBuffer && !markdown) process.stdout.write(chunk);
+      if (!shouldBuffer && !markdown) process.stdout.write(filter(chunk));
       fullResponse += chunk;
     }
     const elapsedMs = performance.now() - startedAt;
+    // An aborted stream ends normally, so check the signal explicitly.
+    abortSignal?.throwIfAborted();
     if (capturedApiError) throw capturedApiError;
 
+    const finishReason = await result.finishReason;
+    const rawFinishReason = await result.rawFinishReason;
     const sourcesText = formatSourcesText((await result.sources) ?? []);
     const usage = await result.usage;
     const responseText = afterResponseTransform
       ? await afterResponseTransform(fullResponse, usage)
       : fullResponse;
 
-    if (shouldBuffer || markdown) {
-      process.stdout.write(
-        markdown
-          ? renderMarkdown(responseText + sourcesText)
-          : `${responseText}${sourcesText}\n`,
-      );
+    if (markdown) {
+      writeMarkdown(responseText + sourcesText);
+    } else if (shouldBuffer) {
+      writeOutput(`${responseText}${sourcesText}\n`);
     } else {
-      process.stdout.write(`${sourcesText}\n`);
+      writeOutput(`${sourcesText}\n`);
     }
 
-    if (session) {
-      session.messages.push({ role: "assistant", content: responseText });
-      await session.saveHistory(session.name, session.messages);
-    }
+    // Checked after printing: partial text is shown but never saved.
+    checkCompletion({ finishReason, rawFinishReason, streamed: true });
+    if (session) await saveTurn(session, responseText);
 
     if (showStats) printResponseStats({ usage, elapsedMs, firstTextMs });
     displayCostIfEnabled({ usage, modelString, showCost });

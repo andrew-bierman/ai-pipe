@@ -462,12 +462,12 @@ ai-pipe --json --cost "explain monads" > response.json
 ### Compare costs across models
 
 ```bash
-echo "explain quantum computing in detail" > /tmp/prompt.txt
+echo "explain quantum computing in detail" > prompt.txt
 
-cat /tmp/prompt.txt | ai-pipe -m openai/gpt-4o --cost > /dev/null
-cat /tmp/prompt.txt | ai-pipe -m openai/gpt-4o-mini --cost > /dev/null
-cat /tmp/prompt.txt | ai-pipe -m anthropic/claude-sonnet-4-5 --cost > /dev/null
-cat /tmp/prompt.txt | ai-pipe -m groq/llama-3.3-70b-versatile --cost > /dev/null
+cat prompt.txt | ai-pipe -m openai/gpt-4o --cost > /dev/null
+cat prompt.txt | ai-pipe -m openai/gpt-4o-mini --cost > /dev/null
+cat prompt.txt | ai-pipe -m anthropic/claude-sonnet-4-5 --cost > /dev/null
+cat prompt.txt | ai-pipe -m groq/llama-3.3-70b-versatile --cost > /dev/null
 ```
 
 ---

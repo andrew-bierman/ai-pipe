@@ -1,24 +1,21 @@
-import { bedrock } from "@ai-sdk/amazon-bedrock";
-import { anthropic } from "@ai-sdk/anthropic";
+import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
+import { createAnthropic } from "@ai-sdk/anthropic";
 import { createAzure } from "@ai-sdk/azure";
 import { cerebras } from "@ai-sdk/cerebras";
 import { cohere } from "@ai-sdk/cohere";
 import { deepinfra } from "@ai-sdk/deepinfra";
 import { deepseek } from "@ai-sdk/deepseek";
-import { fal } from "@ai-sdk/fal";
 import { fireworks } from "@ai-sdk/fireworks";
 import { gateway } from "@ai-sdk/gateway";
 import { google } from "@ai-sdk/google";
-import { vertex } from "@ai-sdk/google-vertex";
+import { createVertex } from "@ai-sdk/google-vertex";
 import { groq } from "@ai-sdk/groq";
 import { createHuggingFace } from "@ai-sdk/huggingface";
-import { luma } from "@ai-sdk/luma";
 import { mistral } from "@ai-sdk/mistral";
-import { openai } from "@ai-sdk/openai";
+import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { perplexity } from "@ai-sdk/perplexity";
 import { LoadSettingError, type ProviderV3 } from "@ai-sdk/provider";
-import { replicate } from "@ai-sdk/replicate";
 import { createTogetherAI } from "@ai-sdk/togetherai";
 import { xai } from "@ai-sdk/xai";
 import { openrouter } from "@openrouter/ai-sdk-provider";
@@ -162,8 +159,10 @@ function createHuggingFaceProvider(): ReturnType<typeof createHuggingFace> {
 }
 
 const providers = {
-  openai,
-  anthropic,
+  // These SDKs read their *_BASE_URL variable when created. Creating them per
+  // request makes values from --env-file apply.
+  openai: lazyProvider(() => createOpenAI()),
+  anthropic: lazyProvider(() => createAnthropic()),
   google,
   perplexity,
   xai,
@@ -175,8 +174,8 @@ const providers = {
   openrouter,
   azure: lazyProvider(createAzureProvider),
   togetherai: lazyProvider(createTogetherAIProvider),
-  bedrock,
-  vertex,
+  bedrock: lazyProvider(() => createAmazonBedrock()),
+  vertex: lazyProvider(() => createVertex()),
   ollama: {
     ...lazyProvider(createOllamaProvider),
     rerankingModel: (modelId: string) =>
@@ -189,9 +188,6 @@ const providers = {
   deepinfra,
   cerebras,
   gateway,
-  luma,
-  fal,
-  replicate,
 };
 
 export const registry = createProviderRegistry(providers, { separator: "/" });
@@ -258,12 +254,47 @@ function getCustomEndpoint(
   return { endpoint, endpointKey: apiKey };
 }
 
+/** Environment settings the cloud SDKs read to choose an endpoint. */
+const CLOUD_ENDPOINT_ENV_VARS: Partial<Record<ProviderId, readonly string[]>> =
+  {
+    openai: ["OPENAI_BASE_URL"],
+    anthropic: ["ANTHROPIC_BASE_URL"],
+    azure: ["AZURE_BASE_URL", "AZURE_RESOURCE_NAME"],
+    bedrock: [
+      "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+      "AWS_ENDPOINT_URL",
+      "AWS_REGION",
+    ],
+    vertex: ["GOOGLE_VERTEX_PROJECT", "GOOGLE_VERTEX_LOCATION"],
+  };
+
+/**
+ * Endpoint identity for cache keys. Cloud endpoint settings are included here
+ * rather than in getProviderEndpoint, whose endpoint is a URL that callers
+ * query and display.
+ */
 export function getModelCacheScope(
   modelString: string,
   customProviders?: CustomProviders,
 ) {
   const { provider } = parseModel(modelString);
-  return getProviderEndpoint(provider, customProviders);
+  const scope = getProviderEndpoint(provider, customProviders);
+  if (!scope || scope.endpoint) return scope;
+
+  const builtIn = ProviderIdSchema.safeParse(provider);
+  if (!builtIn.success) return scope;
+  // A Vertex API key selects the global express endpoint, which ignores the
+  // project and location.
+  const settings =
+    builtIn.data === "vertex" && process.env.GOOGLE_VERTEX_API_KEY
+      ? ["vertex-express"]
+      : (CLOUD_ENDPOINT_ENV_VARS[builtIn.data] ?? []).flatMap((name) => {
+          const value = process.env[name]?.trim();
+          return value ? [`${name}=${value}`] : [];
+        });
+  return settings.length > 0
+    ? { ...scope, endpoint: settings.join("\n") }
+    : scope;
 }
 
 export function getProviderEndpoint(
@@ -295,7 +326,8 @@ export function getProviderEndpoint(
  * Most providers require a single API key, but some (e.g., bedrock, vertex)
  * require multiple environment variables. All variables must be set for the
  * provider to be usable, unless the provider defines accepted aliases in
- * PROVIDER_ENV_VAR_ALTERNATIVES (any one alias satisfies that key).
+ * PROVIDER_ENV_VAR_ALTERNATIVES (any one alias satisfies that key) or a
+ * different credential set in PROVIDER_ALTERNATIVE_CREDENTIAL_SETS.
  */
 export const PROVIDER_ENV_VARS: Record<ProviderId, readonly string[]> = {
   openai: ["OPENAI_API_KEY"],
@@ -311,7 +343,7 @@ export const PROVIDER_ENV_VARS: Record<ProviderId, readonly string[]> = {
   openrouter: ["OPENROUTER_API_KEY"],
   azure: ["AZURE_AI_API_KEY"],
   togetherai: ["TOGETHERAI_API_KEY"],
-  bedrock: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
+  bedrock: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"],
   vertex: ["GOOGLE_VERTEX_PROJECT", "GOOGLE_VERTEX_LOCATION"],
   ollama: [],
   lmstudio: [],
@@ -321,19 +353,39 @@ export const PROVIDER_ENV_VARS: Record<ProviderId, readonly string[]> = {
   deepinfra: ["DEEPINFRA_API_KEY"],
   cerebras: ["CEREBRAS_API_KEY"],
   gateway: ["AI_GATEWAY_API_KEY"],
-  luma: ["LUMA_API_KEY"],
-  fal: ["FAL_API_KEY"],
-  replicate: ["REPLICATE_API_TOKEN"],
 } as const satisfies Record<ProviderId, readonly string[]>;
 
 export const PROVIDER_OPTIONAL_ENV_VARS: Partial<
   Record<ProviderId, readonly string[]>
 > = {
   azure: ["AZURE_RESOURCE_NAME", "AZURE_BASE_URL"],
+  bedrock: ["AWS_BEARER_TOKEN_BEDROCK"],
+  vertex: ["GOOGLE_VERTEX_API_KEY"],
   ollama: [LOCAL_ENDPOINTS.ollama.envVar],
   lmstudio: [LOCAL_ENDPOINTS.lmstudio.envVar, LOCAL_API_KEYS.lmstudio],
   local: [LOCAL_API_KEYS.local],
 };
+
+/** Complete credential sets accepted instead of the PROVIDER_ENV_VARS entry. */
+const PROVIDER_ALTERNATIVE_CREDENTIAL_SETS: Partial<
+  Record<ProviderId, readonly (readonly string[])[]>
+> = {
+  bedrock: [["AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION"]],
+  vertex: [["GOOGLE_VERTEX_API_KEY"]],
+};
+
+/**
+ * Sets of environment variables that authenticate a provider. Setting every
+ * variable of any one set is enough. The first set is PROVIDER_ENV_VARS.
+ */
+export function getProviderCredentialSets(
+  provider: ProviderId,
+): readonly (readonly string[])[] {
+  return [
+    PROVIDER_ENV_VARS[provider],
+    ...(PROVIDER_ALTERNATIVE_CREDENTIAL_SETS[provider] ?? []),
+  ];
+}
 
 /**
  * Return the accepted environment variable names for a provider's API key.
@@ -352,22 +404,49 @@ export function getProviderApiKeyEnvVars(
 /**
  * Return the required environment variables that are missing for a provider.
  * Providers with aliased key names are satisfied when any accepted name is set.
+ * With several credential sets, any complete set is enough; otherwise the
+ * result describes the set the user has started to configure.
  */
 export function getMissingProviderEnvVars(
   provider: ProviderId,
   env: Record<string, string | undefined> = process.env,
 ): readonly string[] {
   const alternatives = PROVIDER_ENV_VAR_ALTERNATIVES[provider];
-  return PROVIDER_ENV_VARS[provider].filter((varName) => {
-    const accepted = alternatives?.includes(varName) ? alternatives : [varName];
-    return !accepted.some((name) => env[name]);
-  });
+  let missing: readonly string[] = [];
+  let mostPresent = -1;
+  for (const set of getProviderCredentialSets(provider)) {
+    const missingFromSet = set.filter((varName) => {
+      const accepted = alternatives?.includes(varName)
+        ? alternatives
+        : [varName];
+      return !accepted.some((name) => env[name]);
+    });
+    if (missingFromSet.length === 0) return [];
+    const present = set.length - missingFromSet.length;
+    if (present > mostPresent) {
+      missing = missingFromSet;
+      mostPresent = present;
+    }
+  }
+  return missing;
+}
+
+/** Providers whose credentials cannot be expressed as one apiKeys.json entry. */
+const MULTI_CREDENTIAL_PROVIDERS: ReadonlySet<string> = new Set([
+  "bedrock",
+  "vertex",
+]);
+
+/** Whether an apiKeys.json entry can supply this provider's credentials. */
+export function acceptsConfigApiKey(provider: string): boolean {
+  return !MULTI_CREDENTIAL_PROVIDERS.has(provider);
 }
 
 /** Environment variable populated by an entry in the CLI's apiKeys config. */
 export function getProviderConfigEnvVar(
   provider: ProviderId,
 ): string | undefined {
+  if (!acceptsConfigApiKey(provider)) return undefined;
   switch (provider) {
     case "lmstudio":
     case "local":
@@ -452,6 +531,19 @@ export class MissingProviderEnvError extends ProviderResolutionError {
   }
 }
 
+const ENV_VAR_PLACEHOLDERS: Readonly<Record<string, string>> = {
+  AWS_REGION: "<your-region>",
+  GOOGLE_VERTEX_PROJECT: "<your-project>",
+  GOOGLE_VERTEX_LOCATION: "<your-location>",
+};
+
+/** Describe credential sets, e.g. "A + B, or C". */
+export function formatCredentialSets(
+  sets: readonly (readonly string[])[],
+): string {
+  return sets.map((set) => set.join(" + ")).join(", or ");
+}
+
 /**
  * Resolve a model string to an AI SDK LanguageModel instance.
  *
@@ -495,16 +587,25 @@ export function resolveModel(
         if (v === LOCAL_ENDPOINTS.local.envVar) {
           return `export ${v}=http://127.0.0.1:8080/v1`;
         }
-        return `export ${v}=<your-key>`;
+        return `export ${v}=${ENV_VAR_PLACEHOLDERS[v] ?? "<your-key>"}`;
       })
       .join("\n  ");
-    const usesApiKey = missingVars.some(
-      (v) => v.endsWith("_API_KEY") || v.endsWith("_TOKEN"),
-    );
+    const usesApiKey =
+      acceptsConfigApiKey(provider) &&
+      missingVars.some((v) => v.endsWith("_API_KEY") || v.endsWith("_TOKEN"));
     const apiKeysHint = usesApiKey
       ? ` Or add the key(s) to ~/.ai-pipe/apiKeys.json.`
       : "";
-    const message = `Missing required environment variable(s): ${missingVars.join(", ")}.\nSet them with:\n  ${exportCmds}${apiKeysHint}`;
+    const credentialSets = getProviderCredentialSets(result.data);
+    const setsHint =
+      credentialSets.length > 1
+        ? `\nAccepted credentials for ${provider}: ${formatCredentialSets(credentialSets)}.`
+        : "";
+    const profileHint =
+      result.data === "bedrock"
+        ? " AWS profiles, SSO, and instance roles are not supported."
+        : "";
+    const message = `Missing required environment variable(s): ${missingVars.join(", ")}.\nSet them with:\n  ${exportCmds}${apiKeysHint}${setsHint}${profileHint}`;
     throw new MissingProviderEnvError(missingVars, message);
   }
 
@@ -524,6 +625,8 @@ export function printProviders(customProviders?: CustomProviders): void {
     ...entries.map(([name]) => name.length),
   );
   const envVarLabels = SUPPORTED_PROVIDERS.map((provider) => {
+    const credentialSets = getProviderCredentialSets(provider);
+    if (credentialSets.length > 1) return formatCredentialSets(credentialSets);
     const required = PROVIDER_ENV_VARS[provider];
     const alternatives = PROVIDER_ENV_VAR_ALTERNATIVES[provider];
     const requiredLabels = required.map((envVar) =>

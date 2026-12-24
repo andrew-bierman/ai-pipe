@@ -300,6 +300,21 @@ describe("loadConfig", () => {
     }
   });
 
+  test("skips apiKeys.json entries that cannot be a single key", async () => {
+    const dir = makeTmpDir();
+    await Bun.write(
+      join(dir, "apiKeys.json"),
+      JSON.stringify({ openai: "sk-good", bedrock: "x", vertex: "y" }),
+    );
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await loadConfig(dir)).apiKeys).toEqual({ openai: "sk-good" });
+      expect(String(warn.mock.calls[0]?.[0])).toContain("bedrock, vertex");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test("valid apiKeys.json with all providers", async () => {
     const dir = makeTmpDir();
     const keys = {
@@ -921,15 +936,30 @@ describe("resolveAlias", () => {
     expect(resolveAlias(config, "CLAUDE")).toBe("CLAUDE");
   });
 
-  test("does not recursively resolve aliases", () => {
+  test("resolves aliases that point to other aliases", () => {
+    const aliases = { a: "b", b: "openai/gpt-4o" };
+    expect(resolveAlias({ aliases }, "a")).toBe("openai/gpt-4o");
+  });
+
+  test("throws on an alias cycle but tolerates an identity alias", () => {
+    const aliases = { a: "b", b: "a", same: "same" };
+    expect(() => resolveAlias({ aliases }, "a")).toThrow("a -> b -> a");
+    expect(resolveAlias({ aliases }, "same")).toBe("same");
+  });
+
+  test("uses providers.<id>.model for a bare provider name", () => {
     const config = {
-      aliases: {
-        a: "b",
-        b: "openai/gpt-4o",
+      aliases: { claude: "anthropic" },
+      providers: {
+        anthropic: { model: "claude-sonnet-4-5" },
+        openai: { model: "openai/gpt-4o-mini" },
+        groq: { temperature: 0.5 },
       },
     };
-    // "a" resolves to "b", not to "openai/gpt-4o"
-    expect(resolveAlias(config, "a")).toBe("b");
+    expect(resolveAlias(config, "claude")).toBe("anthropic/claude-sonnet-4-5");
+    expect(resolveAlias(config, "openai")).toBe("openai/gpt-4o-mini");
+    expect(resolveAlias(config, "groq")).toBe("groq");
+    expect(resolveAlias(config, "openai/o1")).toBe("openai/o1");
   });
 
   test("handles alias with special characters in value", () => {
@@ -945,6 +975,17 @@ describe("resolveAlias", () => {
 });
 
 describe("loadConfig with aliases", () => {
+  test("rejects an alias cycle naming the file", async () => {
+    const dir = makeTmpDir();
+    await Bun.write(
+      join(dir, "config.json"),
+      JSON.stringify({ aliases: { a: "b", b: "a" } }),
+    );
+    const err = await captureConfigError(dir);
+    expect(err.message).toContain(join(dir, "config.json"));
+    expect(err.message).toContain("cycle");
+  });
+
   test("loads config.json with aliases section", async () => {
     const dir = makeTmpDir();
     await Bun.write(

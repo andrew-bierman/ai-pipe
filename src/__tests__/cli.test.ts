@@ -15,7 +15,22 @@ function makeTmpDir(): string {
 }
 
 const testHome = makeTmpDir();
-afterAll(() => rmSync(testHome, { recursive: true, force: true }));
+
+// Stands in for the provider APIs so no test sends a request off this machine.
+const apiRequests: Headers[] = [];
+const fakeApi = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch(request) {
+    apiRequests.push(new Headers(request.headers));
+    return Response.json({ error: { message: "bad key" } }, { status: 401 });
+  },
+});
+
+afterAll(async () => {
+  await fakeApi.stop(true);
+  rmSync(testHome, { recursive: true, force: true });
+});
 
 const CLEAN_ENV = {
   OPENAI_API_KEY: "",
@@ -50,6 +65,8 @@ async function runCLI(
       ...process.env,
       HOME: testHome,
       USERPROFILE: testHome,
+      OPENAI_BASE_URL: `${fakeApi.url}openai`,
+      ANTHROPIC_BASE_URL: `${fakeApi.url}anthropic`,
       ...opts?.env,
     },
   });
@@ -317,9 +334,14 @@ describe("CLI: config directory", () => {
       ),
     ]);
 
-    const { stderr } = await runCLI(["-c", dir, "hello"], { env: CLEAN_ENV });
-    // Should NOT get "Missing required environment variable" — the config key was injected
-    expect(stderr).not.toContain("Missing required environment variable");
+    const { stderr, exitCode } = await runCLI(["-c", dir, "hello"], {
+      env: CLEAN_ENV,
+    });
+    expect(apiRequests.at(-1)?.get("authorization")).toBe(
+      "Bearer sk-fake-config-key",
+    );
+    expect(stderr).toContain("Invalid API key");
+    expect(exitCode).toBe(1);
   });
 
   test("env var takes precedence over apiKeys.json", async () => {
@@ -338,8 +360,8 @@ describe("CLI: config directory", () => {
     const { stderr } = await runCLI(["-c", dir, "hello"], {
       env: { ...CLEAN_ENV, ANTHROPIC_API_KEY: "sk-env-key" },
     });
-    // Should NOT get "Missing required environment variable" — env var is set
-    expect(stderr).not.toContain("Missing required environment variable");
+    expect(apiRequests.at(-1)?.get("x-api-key")).toBe("sk-env-key");
+    expect(stderr).toContain("Invalid API key");
   });
 });
 

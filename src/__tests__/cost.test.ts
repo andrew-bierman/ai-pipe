@@ -76,6 +76,12 @@ describe("getPricing", () => {
     expect(getPricing("", "model")).toBeNull();
   });
 
+  test("returns null when only placeholder pricing exists", () => {
+    for (const provider of ["openrouter", "huggingface", "cerebras"]) {
+      expect(getPricing(provider, "some/model")).toBeNull();
+    }
+  });
+
   test("returns null for default-only providers instead of guessing", () => {
     expect(getPricing("ollama", "llama3")).toBeNull();
     expect(getPricing("openrouter", "some-model")).toBeNull();

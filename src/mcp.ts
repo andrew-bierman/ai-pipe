@@ -77,6 +77,12 @@ export async function loadMCPConfig(configPath: string): Promise<MCPConfig> {
  */
 export class MCPManager {
   private servers: ConnectedServer[] = [];
+  private readonly verbose: boolean;
+
+  /** @param options.verbose - Show server stderr instead of discarding it. */
+  constructor(options: { verbose?: boolean } = {}) {
+    this.verbose = options.verbose ?? false;
+  }
 
   /**
    * Connect to all MCP servers defined in the config.
@@ -97,8 +103,12 @@ export class MCPManager {
       } catch (err) {
         signal?.throwIfAborted();
         const message = err instanceof Error ? err.message : String(err);
+        const hint =
+          isStdioConfig(serverConfig) && !this.verbose
+            ? " (run with --verbose to see the server's stderr)"
+            : "";
         console.warn(
-          `Warning: Failed to connect to MCP server "${name}": ${message}`,
+          `Warning: Failed to connect to MCP server "${name}": ${message}${hint}`,
         );
       }
     }
@@ -120,7 +130,8 @@ export class MCPManager {
         command: config.command,
         args: config.args,
         env: config.env,
-        stderr: "pipe",
+        // A pipe that nobody reads would block a server that logs a lot.
+        stderr: this.verbose ? "inherit" : "ignore",
       });
       client = await createMCPClient({ transport, initializationOptions });
     } else {
@@ -189,20 +200,6 @@ export class MCPManager {
    */
   get serverCount(): number {
     return this.servers.length;
-  }
-
-  /**
-   * Get a summary of all discovered tools for logging purposes.
-   */
-  async getToolSummary(): Promise<Array<{ server: string; tool: string }>> {
-    const summary: Array<{ server: string; tool: string }> = [];
-    for (const server of this.servers) {
-      const serverTools = await server.client.tools();
-      for (const toolName of Object.keys(serverTools)) {
-        summary.push({ server: server.name, tool: toolName });
-      }
-    }
-    return summary;
   }
 
   /**

@@ -49,6 +49,10 @@ ollama pull llama3
 ai-pipe -m ollama/llama3 "say hello"
 ```
 
+### Apple Intelligence
+
+On a Mac with macOS 27 and Apple Intelligence enabled, `apple/on-device` works without an adapter or API key. It accepts text prompts only.
+
 ## Custom providers
 
 Add a `customProviders` entry to `~/.ai-pipe/config.json` for each OpenAI-compatible Chat Completions endpoint. Choose a name that isn't already used by a built-in provider.
@@ -313,35 +317,45 @@ ai-pipe -m togetherai/meta-llama/Llama-3.1-405b-instruct "largest llama"
 
 | | |
 |---|---|
-| **Env Variables** | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
+| **Env Variables** | `AWS_REGION`, and `AWS_BEARER_TOKEN_BEDROCK` or `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` |
 | **Model Format** | `bedrock/<model-id>` |
 | **Sign Up** | https://console.aws.amazon.com/bedrock/ |
 
 ```bash
+export AWS_REGION="us-east-1"
+
+# Bedrock API key
+export AWS_BEARER_TOKEN_BEDROCK="..."
+
+# Or an access key pair
 export AWS_ACCESS_KEY_ID="AKIA..."
 export AWS_SECRET_ACCESS_KEY="..."
 
 ai-pipe -m bedrock/anthropic.claude-sonnet-4-2025-02-19 "via bedrock"
 ```
 
-**Note:** Both `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` must be set. Pricing varies by region.
+**Note:** A region is always required. Pricing varies by region.
 
 ### Google Vertex AI
 
 | | |
 |---|---|
-| **Env Variables** | `GOOGLE_VERTEX_PROJECT`, `GOOGLE_VERTEX_LOCATION` |
+| **Env Variables** | `GOOGLE_VERTEX_API_KEY`, or `GOOGLE_VERTEX_PROJECT` + `GOOGLE_VERTEX_LOCATION` |
 | **Model Format** | `vertex/<model-id>` |
 | **Sign Up** | https://console.cloud.google.com/vertex-ai |
 
 ```bash
+# API key
+export GOOGLE_VERTEX_API_KEY="..."
+
+# Or a project and location
 export GOOGLE_VERTEX_PROJECT="my-project-id"
 export GOOGLE_VERTEX_LOCATION="us-central1"
 
 ai-pipe -m vertex/gemini-2.5-pro "via vertex"
 ```
 
-**Note:** Both env vars are required. This uses Google Cloud authentication, which may also require `gcloud auth` or a service account.
+**Note:** The project and location form uses Google Cloud authentication, which may also require `gcloud auth` or a service account.
 
 ### Hugging Face
 
@@ -370,6 +384,14 @@ export DEEPINFRA_API_KEY="..."
 
 ai-pipe -m deepinfra/meta-llama/Llama-3.3-70b-Instruct "fast open source"
 ```
+
+### Cerebras
+
+Set `CEREBRAS_API_KEY` and use `cerebras/<model-id>`.
+
+### Vercel AI Gateway
+
+Set `AI_GATEWAY_API_KEY` and use `gateway/<provider>/<model-id>`.
 
 ## Checking Provider Status
 

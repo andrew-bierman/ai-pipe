@@ -1,17 +1,14 @@
 import { type LanguageModel, type ModelMessage, streamText } from "ai";
-import type { GenerationSettings } from "./config.ts";
+import { assertComplete, finishWarning } from "./completion.ts";
 import type { UsageInfo } from "./cost.ts";
 import { calculateCost, formatCost, parseModelString } from "./cost.ts";
 import { renderMarkdown } from "./markdown.ts";
+import type { RequestOptions } from "./options.ts";
 import { formatResponseStats } from "./stats.ts";
+import { createTerminalFilter } from "./terminal.ts";
 
 export const EXIT_COMMANDS = new Set(["exit", "quit", "/bye"]);
 export const CLEAR_COMMAND = "/clear";
-
-type ChatGenerationSettings = GenerationSettings & {
-  temperature?: number;
-  maxOutputTokens?: number;
-};
 
 export interface ChatOptions {
   model: LanguageModel;
@@ -21,10 +18,8 @@ export interface ChatOptions {
     modelString: string;
   };
   modelSuggestions?: (currentModel: string, query: string) => Promise<string[]>;
-  generationForModel?: (model: string) => ChatGenerationSettings;
-  system?: string;
-  temperature?: number;
-  maxOutputTokens?: number;
+  /** Settings for each model, including system prompt and sampling. */
+  optionsForModel?: (model: string) => RequestOptions;
   markdown: boolean;
   showCost: boolean;
   showStats?: boolean;
@@ -122,22 +117,11 @@ export async function startChat(options: ChatOptions): Promise<void> {
     else close();
   }
 
-  function getActiveGenerationSettings(): ChatGenerationSettings {
-    return {
-      temperature: options.temperature,
-      maxOutputTokens: options.maxOutputTokens,
-      ...options.generationForModel?.(modelString),
-    };
-  }
-
+  // The running cost is kept: clearing the context does not refund it.
   function reset() {
     messages.length = 0;
-    if (options.system)
-      messages.push({ role: "system", content: options.system });
     lastPrompt = undefined;
-    totalCost = 0;
-    totalInputTokens = 0;
-    totalOutputTokens = 0;
+    lastPromptIndex = 0;
   }
 
   const warningLogger = globalThis.AI_SDK_LOG_WARNINGS;
@@ -152,7 +136,6 @@ export async function startChat(options: ChatOptions): Promise<void> {
       }
     };
   }
-  reset();
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", close);
   try {
@@ -173,8 +156,9 @@ export async function startChat(options: ChatOptions): Promise<void> {
           maxOutputTokens,
           maxRetries = "SDK default",
           providerOptions,
+          system: _system,
           ...settings
-        } = getActiveGenerationSettings();
+        } = options.optionsForModel?.(modelString) ?? {};
         const activeSettings = {
           model: modelString,
           markdown: options.markdown,
@@ -234,13 +218,16 @@ export async function startChat(options: ChatOptions): Promise<void> {
       const started = performance.now();
       let firstTextMs: number | undefined;
       let text = "";
+      let shown = "";
+      const filter = createTerminalFilter();
       let streamError: unknown;
       let usage: UsageInfo | undefined;
+      let warning: string | undefined;
       const controller = new AbortController();
       active = controller;
       try {
         const result = streamText({
-          ...getActiveGenerationSettings(),
+          ...options.optionsForModel?.(modelString),
           model,
           messages: [
             ...messages.slice(0, lastPromptIndex),
@@ -254,18 +241,32 @@ export async function startChat(options: ChatOptions): Promise<void> {
         for await (const chunk of result.textStream) {
           if (chunk) firstTextMs ??= performance.now() - started;
           text += chunk;
-          update(text);
+          shown += filter(chunk);
+          update(shown);
         }
         if (controller.signal.aborted) throw controller.signal.reason;
         if (streamError) throw streamError;
+        const finishReason = await result.finishReason;
+        assertComplete({
+          finishReason,
+          rawFinishReason: await result.rawFinishReason,
+          streamed: true,
+        });
+        warning = finishWarning({ finishReason });
+        if (!text.trim()) warning ??= "The model returned an empty response.";
         usage = await result.usage;
-        if (retry) messages.length = lastPromptIndex;
-        messages.push(
-          { role: "user", content: prompt },
-          { role: "assistant", content: text },
-        );
+        // An empty reply is left out: providers reject it in later requests.
+        if (text.trim()) {
+          if (retry) messages.length = lastPromptIndex;
+          messages.push(
+            { role: "user", content: prompt },
+            { role: "assistant", content: text },
+          );
+        }
       } catch (error) {
-        update(text, true);
+        update(shown, true);
+        // Scripts that pipe input need a failure status. People see the notice.
+        if (!interactive && !controller.signal.aborted) process.exitCode = 1;
         if (!closing) {
           view.notice(
             controller.signal.aborted
@@ -279,7 +280,8 @@ export async function startChat(options: ChatOptions): Promise<void> {
       }
       if (closing) break;
       const elapsedMs = performance.now() - started;
-      update(text, true);
+      update(shown, true);
+      if (warning) view.notice(warning);
       if (options.showStats)
         view.notice(formatResponseStats({ usage, elapsedMs, firstTextMs }));
       if (!usage || (!options.showCost && options.budget === undefined))

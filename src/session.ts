@@ -1,45 +1,74 @@
-import { readdir, unlink } from "node:fs/promises";
+import { chmod, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import type { ModelMessage } from "ai";
+import { z } from "zod";
 
 import { writeFileAtomic } from "./atomic-write.ts";
 import { APP } from "./constants.ts";
-import { type HistoryMessage, HistorySchema } from "./index.ts";
 
 const HOME_DIR = Bun.env.HOME ?? Bun.env.USERPROFILE ?? "";
 const HISTORY_DIR = join(HOME_DIR, APP.configDirName, "history");
 
 /**
- * Export a session to JSON format.
+ * Sanitize a session name by replacing invalid characters with underscores.
  *
- * Reads the session file from the history directory and returns its
- * contents as a formatted JSON string. Throws if the session
- * does not exist.
+ * Only alphanumeric characters, hyphens, and underscores are preserved.
+ * All other characters are replaced with "_" to prevent directory traversal
+ * and filesystem issues.
  *
- * @param sessionName - The name of the session to export.
- * @returns A pretty-printed JSON string of the session messages.
+ * @param session - The raw session name to sanitize.
+ * @returns A sanitized session name safe for use as a filename.
  */
-async function readSessionMessages(
-  sessionName: string,
-): Promise<HistoryMessage[]> {
-  const path = join(HISTORY_DIR, `${sessionName}.json`);
+export function sanitizeSessionName(session: string): string {
+  return session.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+/** Zod schema for one multimodal content part in conversation history. */
+export const HistoryContentPartSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("text"), text: z.string() }),
+  z.object({
+    type: z.literal("image"),
+    image: z.string(),
+    mediaType: z.string().optional(),
+  }),
+]);
+
+/** Zod schema for a single conversation history message. */
+export const HistoryMessageSchema = z.object({
+  role: z.enum(["user", "assistant", "system"]),
+  content: z.union([z.string(), z.array(HistoryContentPartSchema)]),
+});
+
+/** A single message in the conversation history. */
+export type HistoryMessage = z.infer<typeof HistoryMessageSchema>;
+
+/** Zod schema for validating a full conversation history (array of messages). */
+export const HistorySchema = z.array(HistoryMessageSchema);
+
+function getHistoryPath(session: string): string {
+  return join(HISTORY_DIR, `${session}.json`);
+}
+
+/** Read a session file, or return undefined when it does not exist. */
+async function readSessionFile(path: string): Promise<string | undefined> {
   const file = Bun.file(path);
-  if (!(await file.exists())) {
-    throw new Error(`Session "${sessionName}" not found`);
-  }
-  let content: string;
+  if (!(await file.exists())) return undefined;
   try {
-    content = await file.text();
+    return await file.text();
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Could not read session file ${path}: ${message}`);
+    throw new Error(`Could not read session history file ${path}: ${message}`);
   }
+}
+
+function parseHistory(path: string, content: string): HistoryMessage[] {
   let raw: unknown;
   try {
     raw = JSON.parse(content);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `Invalid session file ${path}: JSON syntax error: ${message}`,
+      `Invalid session history file ${path}: JSON syntax error: ${message}`,
     );
   }
   const result = HistorySchema.safeParse(raw);
@@ -50,11 +79,102 @@ async function readSessionMessages(
         return `${field}: ${issue.message}`;
       })
       .join("; ");
-    throw new Error(`Invalid session file ${path}: ${details}`);
+    throw new Error(`Invalid session history file ${path}: ${details}`);
   }
   return result.data;
 }
 
+/** Older versions saved empty replies, which some providers reject. */
+function isEmptyReply(message: HistoryMessage): boolean {
+  return message.role === "assistant" && message.content.length === 0;
+}
+
+function toModelMessages(path: string, content: string): ModelMessage[] {
+  return parseHistory(path, content).filter(
+    (message) => !isEmptyReply(message),
+  ) as ModelMessage[];
+}
+
+async function writeSessionFile(path: string, content: string): Promise<void> {
+  await writeFileAtomic(path, content);
+  // Older versions created this directory readable by other users.
+  await chmod(HISTORY_DIR, 0o700).catch(() => {});
+}
+
+/** A session loaded for one request. */
+export interface OpenSession {
+  messages: ModelMessage[];
+  /**
+   * Replace the saved history. Throws without writing when another process
+   * changed the session after it was opened.
+   */
+  save: (messages: ModelMessage[]) => Promise<void>;
+}
+
+/** Load a session and remember its contents, so `save` can detect changes. */
+export async function openSession(session: string): Promise<OpenSession> {
+  const path = getHistoryPath(session);
+  let expected = await readSessionFile(path);
+  return {
+    messages: expected === undefined ? [] : toModelMessages(path, expected),
+    async save(messages) {
+      if ((await readSessionFile(path)) !== expected) {
+        throw new Error(
+          `Session "${session}" was changed by another process. This turn was not saved.`,
+        );
+      }
+      const content = JSON.stringify(messages, null, 2);
+      await writeSessionFile(path, content);
+      expected = content;
+    },
+  };
+}
+
+/**
+ * Load conversation history for a named session from disk.
+ *
+ * Returns an empty array for a new session. Throws when the file exists but
+ * cannot be read or is invalid, so callers never overwrite a corrupt session.
+ *
+ * @param session - The sanitized session name.
+ */
+export async function loadHistory(session: string): Promise<ModelMessage[]> {
+  return (await openSession(session)).messages;
+}
+
+/**
+ * Save conversation history without checking for concurrent changes. Use
+ * {@link openSession} when the messages were loaded from the same session.
+ *
+ * @param session - The sanitized session name.
+ * @param messages - The full conversation history to persist.
+ */
+export async function saveHistory(
+  session: string,
+  messages: ModelMessage[],
+): Promise<void> {
+  await writeSessionFile(
+    getHistoryPath(session),
+    JSON.stringify(messages, null, 2),
+  );
+}
+
+async function readSessionMessages(
+  sessionName: string,
+): Promise<HistoryMessage[]> {
+  const path = getHistoryPath(sessionName);
+  const content = await readSessionFile(path);
+  if (content === undefined) {
+    throw new Error(`Session "${sessionName}" not found`);
+  }
+  return parseHistory(path, content);
+}
+
+/**
+ * Export a session as pretty-printed JSON. Throws if it does not exist.
+ *
+ * @param sessionName - The name of the session to export.
+ */
 export async function exportSessionJson(sessionName: string): Promise<string> {
   const messages = await readSessionMessages(sessionName);
   return JSON.stringify(messages, null, 2);
@@ -133,13 +253,13 @@ export async function importSession(
     );
   }
 
-  const path = join(HISTORY_DIR, `${sessionName}.json`);
+  const path = getHistoryPath(sessionName);
   if (!options.force && (await Bun.file(path).exists())) {
     throw new Error(
       `Session "${sessionName}" already exists. Use --force to overwrite.`,
     );
   }
-  await writeFileAtomic(path, JSON.stringify(result.data, null, 2));
+  await writeSessionFile(path, JSON.stringify(result.data, null, 2));
 }
 
 /**
@@ -149,7 +269,7 @@ export async function importSession(
  * @throws If the session file does not exist.
  */
 export async function deleteSession(sessionName: string): Promise<void> {
-  const path = join(HISTORY_DIR, `${sessionName}.json`);
+  const path = getHistoryPath(sessionName);
   const file = Bun.file(path);
   if (!(await file.exists())) {
     throw new Error(`Session "${sessionName}" not found`);
