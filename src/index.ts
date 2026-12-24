@@ -5,6 +5,7 @@ import { defineCommand, renderUsage, runMain, showUsage } from "citty";
 import { z } from "zod";
 
 import pkg from "../package.json";
+import { writeFileAtomic } from "./atomic-write.ts";
 import { buildCacheKey } from "./cache.ts";
 import { executeChain, loadChainConfig } from "./chain.ts";
 import { startChat } from "./chat.ts";
@@ -165,7 +166,15 @@ export {
  */
 interface SessionCommandOptions {
   format?: unknown;
+  force?: unknown;
   rawArgs?: string[];
+}
+
+function hasForceFlag(parsedForce: unknown, rawArgs: string[]): boolean {
+  return (
+    parsedForce === true ||
+    rawArgs.some((arg) => arg === "--force" || arg === "--force=true")
+  );
 }
 
 /**
@@ -216,6 +225,7 @@ Commands:
   list                     List all saved sessions
   export <name> [--format] Export a session (json or md, default: json)
   import <name> [file]     Import a session from file or stdin
+  import <name> [file] --force  Overwrite an existing session
   delete <name>            Delete a session`);
     process.exit(0);
   }
@@ -299,7 +309,9 @@ Commands:
       process.exit(1);
     }
     try {
-      await importSession(name, content);
+      await importSession(name, content, {
+        force: hasForceFlag(options.force, options.rawArgs ?? []),
+      });
       console.log(`Session "${name}" imported successfully.`);
     } catch (err: unknown) {
       console.error(
@@ -338,6 +350,7 @@ Commands:
   list                     List all saved sessions
   export <name> [--format] Export a session (json or md, default: json)
   import <name> [file]     Import a session from file or stdin
+  import <name> [file] --force  Overwrite an existing session
   delete <name>            Delete a session`);
 }
 
@@ -357,11 +370,12 @@ function getHistoryPath(session: string): string {
  * Load conversation history for a named session from disk.
  *
  * History is stored as JSON in `~/.ai-pipe/history/<session>.json`.
- * Returns an empty array if the file does not exist, contains invalid JSON,
- * or fails Zod validation.
+ * Returns an empty array if the file does not exist. Throws when the file
+ * exists but cannot be read, contains invalid JSON, or fails Zod validation,
+ * so callers never silently overwrite a corrupt session history.
  *
  * @param session - The sanitized session name.
- * @returns An array of conversation messages, or empty array on any failure.
+ * @returns An array of conversation messages, or an empty array for a new session.
  */
 export async function loadHistory(session: string): Promise<ModelMessage[]> {
   const path = getHistoryPath(session);
@@ -369,18 +383,33 @@ export async function loadHistory(session: string): Promise<ModelMessage[]> {
   if (!(await file.exists())) {
     return [];
   }
+  let content: string;
   try {
-    const content = await file.text();
-    const raw = JSON.parse(content);
-    const result = HistorySchema.safeParse(raw);
-    if (result.success) {
-      return result.data as ModelMessage[];
-    }
-    // If validation fails, return empty array
-    return [];
-  } catch {
-    return [];
+    content = await file.text();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Could not read session history file ${path}: ${message}`);
   }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Invalid session history file ${path}: JSON syntax error: ${message}`,
+    );
+  }
+  const result = HistorySchema.safeParse(raw);
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => {
+        const field = issue.path.length > 0 ? issue.path.join(".") : "(root)";
+        return `${field}: ${issue.message}`;
+      })
+      .join("; ");
+    throw new Error(`Invalid session history file ${path}: ${details}`);
+  }
+  return result.data as ModelMessage[];
 }
 
 /**
@@ -397,9 +426,7 @@ export async function saveHistory(
   messages: ModelMessage[],
 ): Promise<void> {
   const path = getHistoryPath(session);
-  // Note: Bun.write() automatically creates parent directories (verified),
-  // so no explicit mkdir call is needed here.
-  await Bun.write(path, JSON.stringify(messages, null, 2));
+  await writeFileAtomic(path, JSON.stringify(messages, null, 2));
 }
 
 export interface VerboseConfigDiagnosticsInput {
@@ -1162,6 +1189,7 @@ export const mainCommand = defineCommand({
     if (firstArg === "session") {
       await handleSessionCommand(promptArgs.slice(1), {
         format: args.format,
+        force: args.force,
         rawArgs,
       });
       return;

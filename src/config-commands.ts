@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
+import { writeFileAtomic } from "./atomic-write.ts";
 import { APP } from "./constants.ts";
 import {
   PROVIDER_ENV_VARS,
@@ -22,16 +23,32 @@ const API_KEY_PROVIDERS = new Set<string>(SUPPORTED_PROVIDERS);
 
 /**
  * Read a JSON file and return its parsed contents, or an empty object
- * if the file does not exist or contains invalid JSON.
+ * if the file does not exist. Throws when the file exists but cannot be
+ * parsed, so callers never overwrite a corrupt configuration file.
  */
 async function readJsonFile(path: string): Promise<Record<string, unknown>> {
   const file = Bun.file(path);
   if (!(await file.exists())) return {};
+  let content: string;
   try {
-    return (await file.json()) as Record<string, unknown>;
-  } catch {
-    return {};
+    content = await file.text();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Could not read config file ${path}: ${message}`);
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Invalid config file ${path}: JSON syntax error: ${message}`,
+    );
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Invalid config file ${path}: expected a JSON object`);
+  }
+  return parsed as Record<string, unknown>;
 }
 
 /**
@@ -62,15 +79,10 @@ async function writeJsonFile(
   data: Record<string, unknown>,
 ): Promise<void> {
   ensureConfigDir();
-  await Bun.write(path, `${JSON.stringify(data, null, 2)}\n`);
-  // Restrict permissions on sensitive files (API keys)
-  if (path === API_KEYS_PATH) {
-    try {
-      chmodSync(path, 0o600);
-    } catch {
-      // Best effort — may fail on some platforms
-    }
-  }
+  await writeFileAtomic(path, `${JSON.stringify(data, null, 2)}\n`, {
+    // Restrict permissions on sensitive files (API keys)
+    ...(path === API_KEYS_PATH ? { mode: 0o600 } : {}),
+  });
 }
 
 /**
@@ -298,6 +310,9 @@ function formatValue(value: unknown): string {
  * @param skipConfirmation - If true, skip the confirmation prompt (for testing).
  */
 export async function configReset(skipConfirmation = false): Promise<void> {
+  // Refuse to overwrite an existing config.json that cannot be parsed.
+  await readJsonFile(CONFIG_PATH);
+
   if (!skipConfirmation) {
     process.stdout.write(
       "This will reset config.json to defaults. API keys will not be affected.\nContinue? (y/N) ",
@@ -354,32 +369,37 @@ export function getApiKeysPath(): string {
 export async function handleConfigCommand(args: string[]): Promise<void> {
   const subcommand = args[0];
 
-  switch (subcommand) {
-    case "set": {
-      const key = args[1];
-      const value = args[2];
-      if (!key || !value) {
+  try {
+    switch (subcommand) {
+      case "set": {
+        const key = args[1];
+        const value = args[2];
+        if (!key || !value) {
+          console.error(
+            "Usage: ai-pipe config set <key> <value>\n\nExamples:\n  ai-pipe config set model anthropic/claude-sonnet-4-5\n  ai-pipe config set temperature 0.7\n  ai-pipe config set providers.anthropic.temperature 0.5\n  ai-pipe config set openai sk-your-api-key",
+          );
+          process.exit(1);
+        }
+        await configSet(key, value);
+        break;
+      }
+      case "show":
+        await configShow();
+        break;
+      case "reset":
+        await configReset();
+        break;
+      case "path":
+        configPath();
+        break;
+      default:
         console.error(
-          "Usage: ai-pipe config set <key> <value>\n\nExamples:\n  ai-pipe config set model anthropic/claude-sonnet-4-5\n  ai-pipe config set temperature 0.7\n  ai-pipe config set providers.anthropic.temperature 0.5\n  ai-pipe config set openai sk-your-api-key",
+          "Usage: ai-pipe config <command>\n\nCommands:\n  set <key> <value>  Set a config value\n  show               Show current config\n  reset              Reset config to defaults\n  path               Print config directory path\n\nExamples:\n  ai-pipe config set model anthropic/claude-sonnet-4-5\n  ai-pipe config set temperature 0.7\n  ai-pipe config set openai sk-your-api-key\n  ai-pipe config show\n  ai-pipe config path",
         );
         process.exit(1);
-      }
-      await configSet(key, value);
-      break;
     }
-    case "show":
-      await configShow();
-      break;
-    case "reset":
-      await configReset();
-      break;
-    case "path":
-      configPath();
-      break;
-    default:
-      console.error(
-        "Usage: ai-pipe config <command>\n\nCommands:\n  set <key> <value>  Set a config value\n  show               Show current config\n  reset              Reset config to defaults\n  path               Print config directory path\n\nExamples:\n  ai-pipe config set model anthropic/claude-sonnet-4-5\n  ai-pipe config set temperature 0.7\n  ai-pipe config set openai sk-your-api-key\n  ai-pipe config show\n  ai-pipe config path",
-      );
-      process.exit(1);
+  } catch (err) {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
   }
 }

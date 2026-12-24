@@ -1,0 +1,56 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { writeFileAtomic } from "../atomic-write.ts";
+
+let tempDir: string;
+
+beforeEach(async () => {
+  tempDir = await mkdtemp(join(tmpdir(), "atomic-write-test-"));
+});
+
+afterEach(async () => {
+  await rm(tempDir, { recursive: true, force: true });
+});
+
+describe("writeFileAtomic", () => {
+  test("writes a new file and leaves no temp files behind", async () => {
+    const target = join(tempDir, "nested", "file.json");
+    await writeFileAtomic(target, '{"ok":true}\n');
+
+    expect(await Bun.file(target).text()).toBe('{"ok":true}\n');
+    expect(await readdir(join(tempDir, "nested"))).toEqual(["file.json"]);
+  });
+
+  test("replaces an existing file atomically", async () => {
+    const target = join(tempDir, "file.json");
+    await writeFile(target, "old");
+    await writeFileAtomic(target, "new");
+
+    expect(await Bun.file(target).text()).toBe("new");
+    expect(await readdir(tempDir)).toEqual(["file.json"]);
+  });
+
+  test("cleans up the temp file and preserves the target when rename fails", async () => {
+    const target = join(tempDir, "occupied");
+    await mkdir(target);
+    await writeFile(join(target, "keep.txt"), "keep");
+
+    await expect(writeFileAtomic(target, "data")).rejects.toThrow();
+
+    expect((await stat(target)).isDirectory()).toBe(true);
+    expect(await Bun.file(join(target, "keep.txt")).text()).toBe("keep");
+    const entries = await readdir(tempDir);
+    expect(entries.filter((entry) => entry.includes(".tmp-"))).toEqual([]);
+  });
+
+  test("applies the requested file mode", async () => {
+    const target = join(tempDir, "secret.json");
+    await writeFileAtomic(target, "secret", { mode: 0o600 });
+
+    const info = await stat(target);
+    expect(info.mode & 0o777).toBe(0o600);
+  });
+});

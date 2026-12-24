@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -215,12 +215,24 @@ describe("loadConfig", () => {
     expect(err.message).toContain(configPath);
   });
 
-  test("ignores invalid JSON in apiKeys.json", async () => {
+  test("throws on malformed JSON in apiKeys.json naming the file path", async () => {
     const dir = makeTmpDir();
-    await Bun.write(join(dir, "apiKeys.json"), "not valid json");
+    const apiKeysPath = join(dir, "apiKeys.json");
+    await Bun.write(apiKeysPath, "not valid json");
 
-    const config = await loadConfig(dir);
-    expect(config).toEqual({});
+    const err = await captureConfigError(dir);
+    expect(err.message).toContain(apiKeysPath);
+    expect(err.message).toContain("JSON syntax error");
+  });
+
+  test("throws on schema-invalid apiKeys.json naming the file path", async () => {
+    const dir = makeTmpDir();
+    const apiKeysPath = join(dir, "apiKeys.json");
+    await Bun.write(apiKeysPath, JSON.stringify({ openai: 123 }));
+
+    const err = await captureConfigError(dir);
+    expect(err.message).toContain(apiKeysPath);
+    expect(err.message).toContain("openai");
   });
 
   test("throws on zod-invalid config.json naming path and field (temperature out of range)", async () => {
@@ -252,15 +264,40 @@ describe("loadConfig", () => {
     expect(err.message).toContain(configPath);
   });
 
-  test("ignores apiKeys.json with unknown provider", async () => {
+  test("skips unknown provider keys in apiKeys.json with a warning", async () => {
     const dir = makeTmpDir();
-    await Bun.write(
-      join(dir, "apiKeys.json"),
-      JSON.stringify({ fakeprovider: "sk-test" }),
-    );
+    const apiKeysPath = join(dir, "apiKeys.json");
+    await Bun.write(apiKeysPath, JSON.stringify({ fakeprovider: "sk-test" }));
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
 
-    const config = await loadConfig(dir);
-    expect(config).toEqual({});
+    try {
+      const config = await loadConfig(dir);
+      expect(config).toEqual({});
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain("fakeprovider");
+      expect(String(warn.mock.calls[0]?.[0])).toContain(apiKeysPath);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("keeps known provider keys while skipping unknown ones", async () => {
+    const dir = makeTmpDir();
+    const apiKeysPath = join(dir, "apiKeys.json");
+    await Bun.write(
+      apiKeysPath,
+      JSON.stringify({ openai: "sk-good", fakeprovider: "sk-bad" }),
+    );
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const config = await loadConfig(dir);
+      expect(config.apiKeys).toEqual({ openai: "sk-good" });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain("fakeprovider");
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("valid apiKeys.json with all providers", async () => {
@@ -298,19 +335,19 @@ describe("loadConfig", () => {
     expect(err.message).toContain(configPath);
   });
 
-  test("invalid apiKeys.json does not affect valid config.json", async () => {
+  test("throws on malformed apiKeys.json even when config.json is valid", async () => {
     const dir = makeTmpDir();
+    const apiKeysPath = join(dir, "apiKeys.json");
     await Promise.all([
       Bun.write(
         join(dir, "config.json"),
         JSON.stringify({ model: "openai/gpt-4o" }),
       ),
-      Bun.write(join(dir, "apiKeys.json"), "bad json"),
+      Bun.write(apiKeysPath, "bad json"),
     ]);
 
-    const config = await loadConfig(dir);
-    expect(config.model).toBe("openai/gpt-4o");
-    expect(config.apiKeys).toBeUndefined();
+    const err = await captureConfigError(dir);
+    expect(err.message).toContain(apiKeysPath);
   });
 
   test("uses default directory when none specified", async () => {

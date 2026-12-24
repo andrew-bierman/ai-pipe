@@ -569,6 +569,9 @@ ai-pipe session import my-chat backup.json
 # Import a session from stdin
 cat backup.json | ai-pipe session import my-chat
 
+# Overwrite an existing session
+ai-pipe session import my-chat backup.json --force
+
 # Delete a session
 ai-pipe session delete my-chat
 ```
@@ -619,7 +622,7 @@ Commands:
   config path                  Print config directory path
   session list                 List all saved sessions
   session export <name>        Export a session (--format json|md)
-  session import <name> [file] Import a session from file or stdin
+  session import <name> [file] Import a session (add --force to overwrite)
   session delete <name>        Delete a session
 
 Options:

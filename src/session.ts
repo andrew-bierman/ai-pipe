@@ -1,6 +1,7 @@
 import { readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
+import { writeFileAtomic } from "./atomic-write.ts";
 import { APP } from "./constants.ts";
 import { type HistoryMessage, HistorySchema } from "./index.ts";
 
@@ -17,16 +18,46 @@ const HISTORY_DIR = join(HOME_DIR, APP.configDirName, "history");
  * @param sessionName - The name of the session to export.
  * @returns A pretty-printed JSON string of the session messages.
  */
-export async function exportSessionJson(sessionName: string): Promise<string> {
+async function readSessionMessages(
+  sessionName: string,
+): Promise<HistoryMessage[]> {
   const path = join(HISTORY_DIR, `${sessionName}.json`);
   const file = Bun.file(path);
   if (!(await file.exists())) {
     throw new Error(`Session "${sessionName}" not found`);
   }
-  const content = await file.text();
-  // Parse and re-serialize to ensure valid, formatted JSON
-  const raw = JSON.parse(content);
-  return JSON.stringify(raw, null, 2);
+  let content: string;
+  try {
+    content = await file.text();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Could not read session file ${path}: ${message}`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Invalid session file ${path}: JSON syntax error: ${message}`,
+    );
+  }
+  const result = HistorySchema.safeParse(raw);
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => {
+        const field = issue.path.length > 0 ? issue.path.join(".") : "(root)";
+        return `${field}: ${issue.message}`;
+      })
+      .join("; ");
+    throw new Error(`Invalid session file ${path}: ${details}`);
+  }
+  return result.data;
+}
+
+export async function exportSessionJson(sessionName: string): Promise<string> {
+  const messages = await readSessionMessages(sessionName);
+  return JSON.stringify(messages, null, 2);
 }
 
 /** Render message content as Markdown text, summarizing image parts. */
@@ -49,23 +80,13 @@ function formatHistoryContent(message: HistoryMessage): string {
 export async function exportSessionMarkdown(
   sessionName: string,
 ): Promise<string> {
-  const path = join(HISTORY_DIR, `${sessionName}.json`);
-  const file = Bun.file(path);
-  if (!(await file.exists())) {
-    throw new Error(`Session "${sessionName}" not found`);
-  }
-  const content = await file.text();
-  const raw = JSON.parse(content);
-  const result = HistorySchema.safeParse(raw);
-  if (!result.success) {
-    return "";
-  }
+  const messages = await readSessionMessages(sessionName);
 
   const lines: string[] = [];
   lines.push(`# Session: ${sessionName}`);
   lines.push("");
 
-  for (const message of result.data) {
+  for (const message of messages) {
     const roleLabel =
       message.role.charAt(0).toUpperCase() + message.role.slice(1);
     lines.push(`## ${roleLabel}`);
@@ -88,9 +109,15 @@ export async function exportSessionMarkdown(
  * @param content - A JSON string containing an array of messages.
  * @throws If the content is not valid JSON or fails schema validation.
  */
+export interface ImportSessionOptions {
+  /** Allow replacing an existing session file. */
+  force?: boolean;
+}
+
 export async function importSession(
   sessionName: string,
   content: string,
+  options: ImportSessionOptions = {},
 ): Promise<void> {
   let raw: unknown;
   try {
@@ -107,7 +134,12 @@ export async function importSession(
   }
 
   const path = join(HISTORY_DIR, `${sessionName}.json`);
-  await Bun.write(path, JSON.stringify(result.data, null, 2));
+  if (!options.force && (await Bun.file(path).exists())) {
+    throw new Error(
+      `Session "${sessionName}" already exists. Use --force to overwrite.`,
+    );
+  }
+  await writeFileAtomic(path, JSON.stringify(result.data, null, 2));
 }
 
 /**

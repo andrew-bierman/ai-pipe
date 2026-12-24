@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -37,6 +37,11 @@ async function writeSession(
   await Bun.write(path, JSON.stringify(messages, null, 2));
 }
 
+function defaultHistoryPath(name: string): string {
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
+  return join(home, ".ai-pipe", "history", `${name}.json`);
+}
+
 // ── exportSessionJson ─────────────────────────────────────────────────
 
 describe("exportSessionJson", () => {
@@ -51,6 +56,35 @@ describe("exportSessionJson", () => {
       exportSessionJson(`missing-session-${Date.now()}`),
     ).rejects.toThrow("not found");
   });
+
+  test("throws for corrupt JSON session file instead of returning empty", async () => {
+    const sessionName = `corrupt-json-${Date.now()}`;
+    const path = defaultHistoryPath(sessionName);
+    await Bun.write(path, "not valid json {");
+    try {
+      await expect(exportSessionJson(sessionName)).rejects.toThrow(
+        /Invalid session file.*JSON syntax error/,
+      );
+    } finally {
+      await rm(path, { force: true });
+    }
+  });
+
+  test("throws for schema-invalid session file instead of returning empty", async () => {
+    const sessionName = `corrupt-schema-${Date.now()}`;
+    const path = defaultHistoryPath(sessionName);
+    await Bun.write(
+      path,
+      JSON.stringify([{ role: "unknown_role", content: "test" }]),
+    );
+    try {
+      await expect(exportSessionJson(sessionName)).rejects.toThrow(
+        /Invalid session file/,
+      );
+    } finally {
+      await rm(path, { force: true });
+    }
+  });
 });
 
 // ── exportSessionMarkdown ─────────────────────────────────────────────
@@ -60,6 +94,19 @@ describe("exportSessionMarkdown", () => {
     await expect(
       exportSessionMarkdown(`missing-session-${Date.now()}`),
     ).rejects.toThrow("not found");
+  });
+
+  test("throws for corrupt session file instead of returning empty markdown", async () => {
+    const sessionName = `corrupt-md-${Date.now()}`;
+    const path = defaultHistoryPath(sessionName);
+    await Bun.write(path, "not valid json {");
+    try {
+      await expect(exportSessionMarkdown(sessionName)).rejects.toThrow(
+        /Invalid session file.*JSON syntax error/,
+      );
+    } finally {
+      await rm(path, { force: true });
+    }
   });
 });
 
@@ -108,6 +155,48 @@ describe("importSession", () => {
     await expect(
       importSession("bad-structure", invalidContent),
     ).rejects.toThrow("Invalid session format");
+  });
+
+  test("requires --force to overwrite an existing session", async () => {
+    const sessionName = `import-overwrite-${Date.now()}`;
+    const original = [{ role: "user", content: "original" }];
+    const replacement = [{ role: "user", content: "replacement" }];
+    await importSession(sessionName, JSON.stringify(original));
+    try {
+      await expect(
+        importSession(sessionName, JSON.stringify(replacement)),
+      ).rejects.toThrow(/already exists.*--force/);
+      expect(JSON.parse(await exportSessionJson(sessionName))).toEqual(
+        original,
+      );
+
+      await importSession(sessionName, JSON.stringify(replacement), {
+        force: true,
+      });
+      expect(JSON.parse(await exportSessionJson(sessionName))).toEqual(
+        replacement,
+      );
+    } finally {
+      await deleteSession(sessionName);
+    }
+  });
+
+  test("leaves no temp files behind after importing", async () => {
+    const sessionName = `import-atomic-${Date.now()}`;
+    const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
+    const dir = join(home, ".ai-pipe", "history");
+    await importSession(
+      sessionName,
+      JSON.stringify([{ role: "user", content: "atomic" }]),
+    );
+    try {
+      const entries = await readdir(dir);
+      expect(
+        entries.filter((entry) => entry.includes(`${sessionName}.json.tmp-`)),
+      ).toEqual([]);
+    } finally {
+      await deleteSession(sessionName);
+    }
   });
 });
 
