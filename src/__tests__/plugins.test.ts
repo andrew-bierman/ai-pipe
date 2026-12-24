@@ -1,4 +1,7 @@
 import { describe, expect, mock, test } from "bun:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   type AfterResponseContext,
   type BeforeRequestContext,
@@ -338,3 +341,247 @@ describe("Plugin lifecycle", () => {
     expect(manager.getLoadedPlugins()).toEqual(["lifecycle-plugin v1.0.0"]);
   });
 });
+
+// ── Plugin loading paths and hook context ─────────────────────────
+
+describe("PluginManager options and hook detection", () => {
+  test("passes per-plugin options and detects afterResponse hooks", async () => {
+    const manager = new PluginManager();
+    manager.addPlugin({ name: "noop" });
+    expect(manager.hasAfterResponseHook()).toBe(false);
+
+    let captured: AfterResponseContext | undefined;
+    manager.addPlugin(
+      {
+        name: "spy",
+        afterResponse: (ctx) => {
+          captured = ctx;
+          return ctx.text;
+        },
+      },
+      { label: "from-add-plugin" },
+    );
+    expect(manager.hasAfterResponseHook()).toBe(true);
+
+    await manager.afterResponse({
+      text: "hello",
+      model: "openai/gpt-4o",
+      usage: { inputTokens: 10, outputTokens: 3, totalTokens: 13 },
+    });
+    expect(captured?.options).toEqual({ label: "from-add-plugin" });
+    expect(captured?.usage?.totalTokens).toBe(13);
+  });
+
+  test("resolves relative plugin paths from the config file directory", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ai-pipe-plugin-paths-"));
+    try {
+      await mkdir(join(root, "configs"), { recursive: true });
+      await Bun.write(
+        join(root, "relative-plugin.ts"),
+        'export default {\n  name: "relative-plugin",\n  beforeRequest: ({ prompt }) => "relative:" + prompt,\n};\n',
+      );
+      const configPath = join(root, "configs", "plugins.json");
+      await Bun.write(
+        configPath,
+        JSON.stringify([{ path: "../relative-plugin.ts" }]),
+      );
+
+      const manager = new PluginManager();
+      await manager.loadPlugins(configPath);
+      expect(manager.getLoadedPlugins()).toEqual(["relative-plugin"]);
+      expect(
+        await manager.beforeRequest({
+          prompt: "hello",
+          model: "openai/gpt-4o",
+        }),
+      ).toBe("relative:hello");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+// ── CLI integration ────────────────────────────────────────────────
+
+const CLI = join(import.meta.dir, "..", "index.ts");
+const MODEL = "community/example-model";
+const COMPLETION = {
+  id: "chatcmpl-local",
+  created: 1,
+  model: MODEL,
+};
+
+async function runCli(
+  args: string[],
+  env: Record<string, string>,
+  testHome: string,
+) {
+  const proc = Bun.spawn(
+    [process.execPath, CLI, "--config", testHome, "--no-update-check", ...args],
+    {
+      cwd: testHome,
+      env: {
+        HOME: testHome,
+        USERPROFILE: testHome,
+        OPENAI_API_KEY: "cloud-key-must-stay-private",
+        ...env,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+      signal: AbortSignal.timeout(4_000),
+    },
+  );
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { stdout, stderr, exitCode };
+}
+
+function serveChat(respond: () => Response) {
+  const requests: unknown[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (
+        request.method !== "POST" ||
+        new URL(request.url).pathname !== "/v1/chat/completions"
+      ) {
+        return new Response("Unknown endpoint", { status: 404 });
+      }
+      requests.push(await request.json());
+      return respond();
+    },
+  });
+  return { server, requests };
+}
+
+function chatCompletion(content = "raw answer") {
+  return Response.json({
+    ...COMPLETION,
+    object: "chat.completion",
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content },
+        finish_reason: "stop",
+      },
+    ],
+    usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+  });
+}
+
+test("buffers streaming output and passes plugin options to afterResponse", async () => {
+  const testHome = await mkdtemp(join(tmpdir(), "ai-pipe-plugin-stream-"));
+  const chunks = [
+    { delta: { role: "assistant", content: "raw " }, finish_reason: null },
+    { delta: { content: "stream" }, finish_reason: null },
+    { delta: {}, finish_reason: "stop" },
+  ].map((choice) => ({
+    ...COMPLETION,
+    object: "chat.completion.chunk",
+    choices: [{ index: 0, ...choice }],
+  }));
+  const events = [
+    ...chunks,
+    {
+      ...COMPLETION,
+      choices: [],
+      usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+    },
+  ];
+  const { server, requests } = serveChat(
+    () =>
+      new Response(
+        `${events.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+  );
+  try {
+    await mkdir(join(testHome, "configs"), { recursive: true });
+    await Bun.write(
+      join(testHome, "stream-plugin.ts"),
+      'export default {\n  name: "stream-plugin",\n  afterResponse: ({ text, options }) => "[" + (options?.label ?? "none") + "]" + text.toUpperCase(),\n};\n',
+    );
+    await Bun.write(
+      join(testHome, "configs", "plugins.json"),
+      JSON.stringify([
+        { path: "../stream-plugin.ts", options: { label: "wrapped" } },
+      ]),
+    );
+    const result = await runCli(
+      ["-m", `lmstudio/${MODEL}`, "--plugins", "configs/plugins.json", "Hello"],
+      { LM_STUDIO_BASE_URL: new URL("/v1", server.url).href },
+      testHome,
+    );
+    expect(result).toEqual({
+      stdout: "[wrapped]RAW STREAM\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(requests).toHaveLength(1);
+  } finally {
+    await server.stop(true);
+    await rm(testHome, { recursive: true, force: true });
+  }
+}, 10_000);
+
+test("applies options and usage from a cached afterResponse", async () => {
+  const testHome = await mkdtemp(join(tmpdir(), "ai-pipe-plugin-cache-"));
+  const { server, requests } = serveChat(() => chatCompletion("raw answer"));
+  try {
+    await Bun.write(
+      join(testHome, "cache-plugin.ts"),
+      'export default {\n  name: "cache-plugin",\n  afterResponse: ({ text, options, usage }) => (options?.marker ?? "none") + ":" + text.toUpperCase() + ":" + (usage?.totalTokens ?? "none"),\n};\n',
+    );
+    await Bun.write(
+      join(testHome, "plugins.json"),
+      JSON.stringify([{ path: "./cache-plugin.ts", options: { marker: "X" } }]),
+    );
+    const args = [
+      "-m",
+      `lmstudio/${MODEL}`,
+      "--no-stream",
+      "--plugins",
+      "plugins.json",
+      "Hello",
+    ];
+    const env = { LM_STUDIO_BASE_URL: new URL("/v1", server.url).href };
+    expect(await runCli(args, env, testHome)).toEqual({
+      stdout: "X:RAW ANSWER:13\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(await runCli(args, env, testHome)).toEqual({
+      stdout: "X:RAW ANSWER:13\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(requests).toHaveLength(1);
+  } finally {
+    await server.stop(true);
+    await rm(testHome, { recursive: true, force: true });
+  }
+}, 10_000);
+
+test("fails loudly when an explicit --plugins file is missing", async () => {
+  const testHome = await mkdtemp(join(tmpdir(), "ai-pipe-plugin-missing-"));
+  const { server, requests } = serveChat(() => chatCompletion());
+  try {
+    const result = await runCli(
+      ["-m", `lmstudio/${MODEL}`, "--plugins", "missing-plugins.json", "Hello"],
+      { LM_STUDIO_BASE_URL: new URL("/v1", server.url).href },
+      testHome,
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("Could not load plugins");
+    expect(result.stderr).toContain("Plugin config not found");
+    expect(requests).toHaveLength(0);
+  } finally {
+    await server.stop(true);
+    await rm(testHome, { recursive: true, force: true });
+  }
+}, 10_000);

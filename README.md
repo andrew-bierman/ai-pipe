@@ -454,10 +454,12 @@ Create `~/.ai-pipe/plugins.json` (auto-loaded if present, or specify with `--plu
 
 ```json
 [
-  { "path": "./my-plugin.ts", "enabled": true },
+  { "path": "./my-plugin.ts", "enabled": true, "options": { "tone": "concise" } },
   { "path": "./another-plugin.js", "enabled": false }
 ]
 ```
+
+Relative `path` entries are resolved from the directory containing the plugins config file. Each plugin's `options` object is passed to its hooks. An explicitly supplied `--plugins` file must exist; only the default `~/.ai-pipe/plugins.json` is skipped when absent.
 
 ### Writing a Plugin
 
@@ -470,12 +472,12 @@ export default {
   version: "1.0.0",
 
   // Transform the prompt before sending to the model
-  beforeRequest: ({ prompt, model, system }) => {
+  beforeRequest: ({ prompt, model, system, options }) => {
     return `[Enhanced] ${prompt}`;
   },
 
   // Transform the response after receiving from the model
-  afterResponse: ({ text, model, usage }) => {
+  afterResponse: ({ text, model, usage, options }) => {
     return text.toUpperCase();
   },
 
@@ -502,7 +504,7 @@ ai-pipe --plugins ./my-plugins.json "hello"
 ai-pipe -P ./my-plugins.json "hello"
 ```
 
-Plugins run in the order they appear in the config file. The `beforeRequest` hook chains (each plugin receives the previous plugin's output), and likewise for `afterResponse`.
+Plugins run in the order they appear in the config file. The `beforeRequest` hook chains (each plugin receives the previous plugin's output), and likewise for `afterResponse`. When any plugin defines `afterResponse`, streaming responses are buffered so the hook transforms the complete response before output; cached responses also pass through `afterResponse` before being printed.
 
 ## 📊 JSON Output
 
