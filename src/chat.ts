@@ -287,12 +287,18 @@ export async function startChat(options: ChatOptions): Promise<void> {
 
       const { provider, modelId } = parseModelString(modelString);
       const cost = calculateCost({ provider, modelId, usage });
-      totalCost += cost.totalCost;
-      totalInputTokens += cost.inputTokens;
-      totalOutputTokens += cost.outputTokens;
-      if (options.showCost) {
+      if (cost) {
+        totalCost += cost.totalCost;
+        totalInputTokens += cost.inputTokens;
+        totalOutputTokens += cost.outputTokens;
+        if (options.showCost) {
+          view.notice(
+            `Cost: ${formatCost(cost)} · session $${totalCost.toFixed(4)}`,
+          );
+        }
+      } else if (options.showCost) {
         view.notice(
-          `Cost: ${formatCost(cost)} · session $${totalCost.toFixed(4)}`,
+          `Cost: unknown pricing for ${modelString} · session $${totalCost.toFixed(4)}`,
         );
       }
       if (options.budget !== undefined && totalCost > options.budget) {

@@ -46,9 +46,10 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult[]> {
 
       const durationMs = performance.now() - start;
       const { provider, modelId } = parseModelString(modelString);
-      const cost = options.showCost
-        ? formatCost(calculateCost({ provider, modelId, usage: result.usage }))
-        : undefined;
+      const costInfo = options.showCost
+        ? calculateCost({ provider, modelId, usage: result.usage })
+        : null;
+      const cost = costInfo ? formatCost(costInfo) : undefined;
 
       const sources =
         result.sources?.length > 0

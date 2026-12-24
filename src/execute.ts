@@ -454,6 +454,10 @@ export function displayCostIfEnabled({
 
   const { provider, modelId } = parseModelString(modelString);
   const costInfo = calculateCost({ provider, modelId, usage });
+  if (!costInfo) {
+    console.error(`\n💰 Cost: unknown pricing for ${modelString}`);
+    return;
+  }
   const formattedCost = formatCost(costInfo);
   console.error(`\n💰 Cost: ${formattedCost}`);
 }
@@ -474,6 +478,7 @@ export function checkBudget({
 
   const { provider, modelId } = parseModelString(modelString);
   const costInfo = calculateCost({ provider, modelId, usage });
+  if (!costInfo) return;
   if (costInfo.totalCost > budget) {
     console.error(
       `⚠️  Budget exceeded: $${costInfo.totalCost.toFixed(4)} (budget: $${budget.toFixed(4)})`,
