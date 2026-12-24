@@ -277,15 +277,31 @@ describe("CLI: config directory", () => {
     expect(exitCode).toBe(1);
   });
 
-  test("ignores invalid config.json gracefully", async () => {
+  test("fails loudly on malformed config.json naming the file path", async () => {
     const dir = makeTmpDir();
-    await Bun.write(join(dir, "config.json"), "not json");
+    const configPath = join(dir, "config.json");
+    await Bun.write(configPath, '{"model": "openai/gpt-4o",}');
 
     const { stderr, exitCode } = await runCLI(["-c", dir, "hello"], {
       env: CLEAN_ENV,
     });
-    expect(stderr).toContain("Missing required environment variable");
     expect(exitCode).toBe(1);
+    expect(stderr).toContain(configPath);
+    expect(stderr).not.toContain("Missing required environment variable");
+  });
+
+  test("fails loudly on schema-invalid config.json naming path and field", async () => {
+    const dir = makeTmpDir();
+    const configPath = join(dir, "config.json");
+    await Bun.write(configPath, JSON.stringify({ temperature: 5 }));
+
+    const { stderr, exitCode } = await runCLI(["-c", dir, "hello"], {
+      env: CLEAN_ENV,
+    });
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain(configPath);
+    expect(stderr).toContain("temperature");
+    expect(stderr).not.toContain("Missing required environment variable");
   });
 
   test("apiKeys.json provides API key (bypasses missing key error)", async () => {

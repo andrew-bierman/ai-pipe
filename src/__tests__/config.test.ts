@@ -21,6 +21,16 @@ function makeTmpDir(): string {
   return dir;
 }
 
+async function captureConfigError(dir: string): Promise<Error> {
+  try {
+    await loadConfig(dir);
+  } catch (err) {
+    expect(err).toBeInstanceOf(Error);
+    return err as Error;
+  }
+  throw new Error("Expected loadConfig to throw");
+}
+
 describe("ConfigSchema", () => {
   test("accepts empty object", () => {
     expect(ConfigSchema.parse({})).toEqual({});
@@ -195,12 +205,14 @@ describe("loadConfig", () => {
     expect(config).toEqual({});
   });
 
-  test("ignores invalid JSON in config.json", async () => {
+  test("throws on malformed JSON in config.json naming the file path", async () => {
     const dir = makeTmpDir();
-    await Bun.write(join(dir, "config.json"), "not valid json {{{");
+    const configPath = join(dir, "config.json");
+    // Trailing comma is a common malformed-JSON mistake
+    await Bun.write(configPath, '{\n  "model": "openai/gpt-4o",\n}');
 
-    const config = await loadConfig(dir);
-    expect(config).toEqual({});
+    const err = await captureConfigError(dir);
+    expect(err.message).toContain(configPath);
   });
 
   test("ignores invalid JSON in apiKeys.json", async () => {
@@ -211,31 +223,33 @@ describe("loadConfig", () => {
     expect(config).toEqual({});
   });
 
-  test("ignores zod-invalid config.json (temperature out of range)", async () => {
+  test("throws on zod-invalid config.json naming path and field (temperature out of range)", async () => {
     const dir = makeTmpDir();
-    await Bun.write(
-      join(dir, "config.json"),
-      JSON.stringify({ temperature: 5 }),
-    );
+    const configPath = join(dir, "config.json");
+    await Bun.write(configPath, JSON.stringify({ temperature: 5 }));
 
-    const config = await loadConfig(dir);
-    expect(config).toEqual({});
+    const err = await captureConfigError(dir);
+    expect(err.message).toContain(configPath);
+    expect(err.message).toContain("temperature");
   });
 
-  test("ignores zod-invalid config.json (bad type)", async () => {
+  test("throws on zod-invalid config.json naming path and field (bad type)", async () => {
     const dir = makeTmpDir();
-    await Bun.write(join(dir, "config.json"), JSON.stringify({ model: 42 }));
+    const configPath = join(dir, "config.json");
+    await Bun.write(configPath, JSON.stringify({ model: 42 }));
 
-    const config = await loadConfig(dir);
-    expect(config).toEqual({});
+    const err = await captureConfigError(dir);
+    expect(err.message).toContain(configPath);
+    expect(err.message).toContain("model");
   });
 
-  test("ignores array JSON in config.json", async () => {
+  test("throws on array JSON in config.json naming the file path", async () => {
     const dir = makeTmpDir();
-    await Bun.write(join(dir, "config.json"), "[1, 2, 3]");
+    const configPath = join(dir, "config.json");
+    await Bun.write(configPath, "[1, 2, 3]");
 
-    const config = await loadConfig(dir);
-    expect(config).toEqual({});
+    const err = await captureConfigError(dir);
+    expect(err.message).toContain(configPath);
   });
 
   test("ignores apiKeys.json with unknown provider", async () => {
@@ -269,19 +283,19 @@ describe("loadConfig", () => {
     expect(config.apiKeys).toEqual(keys);
   });
 
-  test("invalid config.json does not affect valid apiKeys.json", async () => {
+  test("throws on invalid config.json even when apiKeys.json is valid", async () => {
     const dir = makeTmpDir();
+    const configPath = join(dir, "config.json");
     await Promise.all([
-      Bun.write(join(dir, "config.json"), "bad json"),
+      Bun.write(configPath, "bad json"),
       Bun.write(
         join(dir, "apiKeys.json"),
         JSON.stringify({ openai: "sk-test" }),
       ),
     ]);
 
-    const config = await loadConfig(dir);
-    expect(config.model).toBeUndefined();
-    expect(config.apiKeys).toEqual({ openai: "sk-test" });
+    const err = await captureConfigError(dir);
+    expect(err.message).toContain(configPath);
   });
 
   test("invalid apiKeys.json does not affect valid config.json", async () => {
@@ -726,10 +740,11 @@ describe("loadConfig with providers", () => {
     expect(config.providers?.openai?.temperature).toBe(1.0);
   });
 
-  test("ignores config.json with invalid provider section", async () => {
+  test("throws on config.json with invalid provider section naming path and field", async () => {
     const dir = makeTmpDir();
+    const configPath = join(dir, "config.json");
     await Bun.write(
-      join(dir, "config.json"),
+      configPath,
       JSON.stringify({
         model: "openai/gpt-4o",
         providers: {
@@ -738,9 +753,9 @@ describe("loadConfig with providers", () => {
       }),
     );
 
-    // Should silently ignore the invalid config
-    const config = await loadConfig(dir);
-    expect(config).toEqual({});
+    const err = await captureConfigError(dir);
+    expect(err.message).toContain(configPath);
+    expect(err.message).toContain("temperature");
   });
 
   test("loads config without providers key (backward compatible)", async () => {
