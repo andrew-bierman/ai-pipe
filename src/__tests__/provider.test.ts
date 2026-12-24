@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { generateText } from "ai";
+import { loadConfig } from "../config.ts";
 import {
   getModelEndpoint,
   getProviderConfigEnvVar,
@@ -611,6 +615,291 @@ describe("resolveModel", () => {
     expect(err.message).toContain(
       "export AI_PIPE_LOCAL_BASE_URL=http://127.0.0.1:8080/v1",
     );
+  });
+});
+
+// ── Credential env aliases and apiKeys.json resolution ────────────────
+
+const CREDENTIAL_PROVIDERS = [
+  {
+    id: "azure",
+    model: "azure/test-deployment",
+    aiPipeEnv: "AZURE_AI_API_KEY",
+    sdkEnv: "AZURE_API_KEY",
+  },
+  {
+    id: "togetherai",
+    model: "togetherai/meta-llama/Llama-3.3-70b-Instruct",
+    aiPipeEnv: "TOGETHERAI_API_KEY",
+    sdkEnv: "TOGETHER_API_KEY",
+  },
+  {
+    id: "huggingface",
+    model: "huggingface/meta-llama/Llama-3.3-70b-Instruct",
+    aiPipeEnv: "HF_TOKEN",
+    sdkEnv: "HUGGINGFACE_API_KEY",
+  },
+] as const;
+
+const CREDENTIAL_ENV_VARS = [
+  ...CREDENTIAL_PROVIDERS.flatMap(({ aiPipeEnv, sdkEnv }) => [
+    aiPipeEnv,
+    sdkEnv,
+  ]),
+  "TOGETHER_AI_API_KEY",
+  "AZURE_RESOURCE_NAME",
+  "AZURE_BASE_URL",
+] as const;
+
+function clearCredentialEnv(): void {
+  for (const envVar of CREDENTIAL_ENV_VARS) delete process.env[envVar];
+}
+
+interface CapturedRequest {
+  url: string;
+  headers: Headers;
+}
+
+async function captureModelRequest(
+  model: ReturnType<typeof resolveModel>,
+): Promise<CapturedRequest[]> {
+  const requests: CapturedRequest[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const request = input instanceof Request ? input : undefined;
+    requests.push({
+      url: request?.url ?? String(input),
+      headers: new Headers(init?.headers ?? request?.headers),
+    });
+    return Response.json(
+      { error: { message: "captured request" } },
+      { status: 401 },
+    );
+  }) as typeof fetch;
+  let error: unknown;
+  try {
+    await model.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "test" }] }],
+    });
+  } catch (caught) {
+    error = caught;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  if (requests.length === 0 && error) throw error;
+  return requests;
+}
+
+function requireRequest(requests: CapturedRequest[]): CapturedRequest {
+  const request = requests[0];
+  if (!request) throw new Error("expected provider to issue one request");
+  return request;
+}
+
+function expectExplicitApiKey(
+  request: CapturedRequest,
+  provider: (typeof CREDENTIAL_PROVIDERS)[number]["id"],
+  expectedKey: string,
+): void {
+  if (provider === "azure") {
+    expect(request.headers.get("api-key")).toBe(expectedKey);
+    expect(request.headers.get("authorization")).toBeNull();
+  } else {
+    expect(request.headers.get("authorization")).toBe(`Bearer ${expectedKey}`);
+  }
+}
+
+function injectConfigApiKeys(config: Awaited<ReturnType<typeof loadConfig>>) {
+  for (const [provider, key] of Object.entries(config.apiKeys ?? {})) {
+    const providerId = ProviderIdSchema.safeParse(provider);
+    if (!providerId.success) continue;
+    const keyVar = getProviderConfigEnvVar(providerId.data);
+    if (keyVar && !process.env[keyVar]) process.env[keyVar] = key;
+  }
+}
+
+describe("provider credential resolution", () => {
+  const originalEnv = { ...process.env };
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+  });
+
+  for (const provider of CREDENTIAL_PROVIDERS) {
+    for (const envVar of [provider.aiPipeEnv, provider.sdkEnv]) {
+      test(`${provider.id} sends explicit apiKey resolved from ${envVar}`, async () => {
+        clearCredentialEnv();
+        const key = `resolved-from-${envVar.toLowerCase()}`;
+        process.env[envVar] = key;
+        if (provider.id === "azure") {
+          process.env.AZURE_BASE_URL = "https://azure.example.test/openai/v1";
+        }
+
+        const requests = await captureModelRequest(
+          resolveModel(provider.model),
+        );
+        expect(requests).toHaveLength(1);
+        expectExplicitApiKey(requireRequest(requests), provider.id, key);
+      });
+    }
+
+    test(`${provider.id} accepts either env var without false missing-key errors`, () => {
+      clearCredentialEnv();
+      process.env[provider.aiPipeEnv] = "ai-pipe-name-key";
+      expect(() => resolveModel(provider.model)).not.toThrow();
+
+      clearCredentialEnv();
+      process.env[provider.sdkEnv] = "sdk-name-key";
+      expect(() => resolveModel(provider.model)).not.toThrow();
+    });
+
+    test(`${provider.id} reports missing key only when both env names are absent`, () => {
+      clearCredentialEnv();
+      let caught: unknown;
+      try {
+        resolveModel(provider.model);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(MissingProviderEnvError);
+      expect(
+        (caught as MissingProviderEnvError).missingVars.length,
+      ).toBeGreaterThan(0);
+    });
+
+    test(`${provider.id} prefers the ai-pipe env key over the SDK env key`, async () => {
+      clearCredentialEnv();
+      process.env[provider.aiPipeEnv] = "ai-pipe-precedence-key";
+      process.env[provider.sdkEnv] = "sdk-precedence-key";
+      if (provider.id === "azure") {
+        process.env.AZURE_BASE_URL = "https://azure.example.test/openai/v1";
+      }
+
+      const requests = await captureModelRequest(resolveModel(provider.model));
+      expect(requests).toHaveLength(1);
+      expectExplicitApiKey(
+        requireRequest(requests),
+        provider.id,
+        "ai-pipe-precedence-key",
+      );
+    });
+  }
+
+  test("azure honors AZURE_RESOURCE_NAME when constructing the provider", async () => {
+    clearCredentialEnv();
+    process.env.AZURE_AI_API_KEY = "azure-resource-key";
+    process.env.AZURE_RESOURCE_NAME = "team-resource";
+
+    const requests = await captureModelRequest(
+      resolveModel("azure/test-deployment"),
+    );
+    expect(requests).toHaveLength(1);
+    expect(
+      requireRequest(requests).url.startsWith(
+        "https://team-resource.openai.azure.com/openai/v1/responses",
+      ),
+    ).toBe(true);
+    expectExplicitApiKey(
+      requireRequest(requests),
+      "azure",
+      "azure-resource-key",
+    );
+  });
+
+  for (const provider of CREDENTIAL_PROVIDERS) {
+    test(`${provider.id} uses the apiKeys.json key and passes it explicitly`, async () => {
+      clearCredentialEnv();
+      const dir = await mkdtemp(join(tmpdir(), "ai-pipe-provider-keys-"));
+      try {
+        const key = `api-keys-json-${provider.id}`;
+        await Bun.write(
+          join(dir, "apiKeys.json"),
+          JSON.stringify({ [provider.id]: key }),
+        );
+        const config = await loadConfig(dir);
+        expect(config.apiKeys).toEqual({ [provider.id]: key });
+        const configuredEnvVar = getProviderConfigEnvVar(provider.id);
+        expect(configuredEnvVar).not.toBeUndefined();
+        expect(CREDENTIAL_ENV_VARS as readonly string[]).toContain(
+          configuredEnvVar ?? "",
+        );
+        injectConfigApiKeys(config);
+        if (provider.id === "azure") {
+          process.env.AZURE_BASE_URL = "https://azure.example.test/openai/v1";
+        }
+
+        const requests = await captureModelRequest(
+          resolveModel(provider.model),
+        );
+        expect(requests).toHaveLength(1);
+        expectExplicitApiKey(requireRequest(requests), provider.id, key);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("azure apiKeys.json key works with AZURE_RESOURCE_NAME", async () => {
+    clearCredentialEnv();
+    const dir = await mkdtemp(join(tmpdir(), "ai-pipe-azure-resource-"));
+    try {
+      await Bun.write(
+        join(dir, "apiKeys.json"),
+        JSON.stringify({ azure: "azure-config-resource-key" }),
+      );
+      const config = await loadConfig(dir);
+      injectConfigApiKeys(config);
+      process.env.AZURE_RESOURCE_NAME = "config-resource";
+
+      const requests = await captureModelRequest(
+        resolveModel("azure/test-deployment"),
+      );
+      expect(requests).toHaveLength(1);
+      expect(
+        requireRequest(requests).url.startsWith(
+          "https://config-resource.openai.azure.com/openai/v1/responses",
+        ),
+      ).toBe(true);
+      expectExplicitApiKey(
+        requireRequest(requests),
+        "azure",
+        "azure-config-resource-key",
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("azure apiKeys.json key works with AZURE_BASE_URL", async () => {
+    clearCredentialEnv();
+    const dir = await mkdtemp(join(tmpdir(), "ai-pipe-azure-base-url-"));
+    try {
+      await Bun.write(
+        join(dir, "apiKeys.json"),
+        JSON.stringify({ azure: "azure-config-base-url-key" }),
+      );
+      const config = await loadConfig(dir);
+      injectConfigApiKeys(config);
+      process.env.AZURE_BASE_URL = "https://azure-proxy.example.test/openai/v1";
+
+      const requests = await captureModelRequest(
+        resolveModel("azure/test-deployment"),
+      );
+      expect(requests).toHaveLength(1);
+      expect(requireRequest(requests).url).toBe(
+        "https://azure-proxy.example.test/openai/v1/responses",
+      );
+      expectExplicitApiKey(
+        requireRequest(requests),
+        "azure",
+        "azure-config-base-url-key",
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
