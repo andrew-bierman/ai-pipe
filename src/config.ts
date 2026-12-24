@@ -171,17 +171,242 @@ if (!HOME_DIR) {
 }
 export const DEFAULT_CONFIG_DIR = join(HOME_DIR, APP.configDirName);
 
-async function loadJsonFile<T>(
+interface JsonSyntaxIssue {
+  index: number;
+  message: string;
+}
+
+class JsonSyntaxFailure extends Error {
+  readonly index: number;
+
+  constructor(index: number, message: string) {
+    super(message);
+    this.index = index;
+  }
+}
+
+/**
+ * Minimal JSON scanner used only to locate syntax errors when `JSON.parse`
+ * fails. Bun's parse errors do not expose an error position, so this reports
+ * the offset, line, and column of the first malformed token.
+ */
+class JsonSyntaxScanner {
+  private index = 0;
+  private readonly source: string;
+
+  constructor(source: string) {
+    this.source = source;
+  }
+
+  scan(): JsonSyntaxIssue | null {
+    try {
+      this.skipWhitespace();
+      if (this.index >= this.source.length) {
+        this.fail("Unexpected end of JSON input");
+      }
+      this.parseValue();
+      this.skipWhitespace();
+      if (this.index < this.source.length) {
+        this.fail(`Unexpected token '${this.source[this.index]}'`);
+      }
+      return null;
+    } catch (err: unknown) {
+      if (err instanceof JsonSyntaxFailure) {
+        return { index: err.index, message: err.message };
+      }
+      throw err;
+    }
+  }
+
+  private fail(message: string, index = this.index): never {
+    throw new JsonSyntaxFailure(index, message);
+  }
+
+  private skipWhitespace(): void {
+    while (this.index < this.source.length) {
+      const ch = this.source[this.index];
+      if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") return;
+      this.index++;
+    }
+  }
+
+  private parseValue(): void {
+    this.skipWhitespace();
+    const ch = this.source[this.index];
+    if (ch === undefined) this.fail("Unexpected end of JSON input");
+    if (ch === "{") {
+      this.parseObject();
+      return;
+    }
+    if (ch === "[") {
+      this.parseArray();
+      return;
+    }
+    if (ch === '"') {
+      this.parseString();
+      return;
+    }
+    if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      this.parseNumber();
+      return;
+    }
+    if (this.source.startsWith("true", this.index)) {
+      this.index += 4;
+      return;
+    }
+    if (this.source.startsWith("false", this.index)) {
+      this.index += 5;
+      return;
+    }
+    if (this.source.startsWith("null", this.index)) {
+      this.index += 4;
+      return;
+    }
+    this.fail(`Unexpected token '${ch}'`);
+  }
+
+  private parseObject(): void {
+    this.index++;
+    this.skipWhitespace();
+    if (this.source[this.index] === "}") {
+      this.index++;
+      return;
+    }
+    while (true) {
+      this.skipWhitespace();
+      const ch = this.source[this.index];
+      if (ch === undefined) {
+        this.fail("Unexpected end of JSON input: unterminated object");
+      }
+      if (ch !== '"') {
+        this.fail("Property name must be a string literal");
+      }
+      this.parseString();
+      this.skipWhitespace();
+      if (this.source[this.index] !== ":") {
+        this.fail("Expected ':' after property name");
+      }
+      this.index++;
+      this.parseValue();
+      this.skipWhitespace();
+      const next = this.source[this.index];
+      if (next === undefined) {
+        this.fail("Unexpected end of JSON input: unterminated object");
+      }
+      if (next === ",") {
+        this.index++;
+        continue;
+      }
+      if (next === "}") {
+        this.index++;
+        return;
+      }
+      this.fail("Expected ',' or '}' after property value");
+    }
+  }
+
+  private parseArray(): void {
+    this.index++;
+    this.skipWhitespace();
+    if (this.source[this.index] === "]") {
+      this.index++;
+      return;
+    }
+    while (true) {
+      this.parseValue();
+      this.skipWhitespace();
+      const next = this.source[this.index];
+      if (next === undefined) {
+        this.fail("Unexpected end of JSON input: unterminated array");
+      }
+      if (next === ",") {
+        this.index++;
+        continue;
+      }
+      if (next === "]") {
+        this.index++;
+        return;
+      }
+      this.fail("Expected ',' or ']' after array element");
+    }
+  }
+
+  private parseString(): void {
+    this.index++;
+    while (this.index < this.source.length) {
+      const ch = this.source[this.index];
+      if (ch === '"') {
+        this.index++;
+        return;
+      }
+      if (ch === "\\") {
+        this.index++;
+        const escaped = this.source[this.index];
+        if (escaped === undefined) {
+          this.fail("Unterminated string literal");
+        }
+        if (escaped === "u") {
+          const hex = this.source.slice(this.index + 1, this.index + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+            this.fail("Invalid Unicode escape in string literal");
+          }
+          this.index += 5;
+          continue;
+        }
+        if (!'"\\/bfnrt'.includes(escaped)) {
+          this.fail(`Invalid escape sequence '\\${escaped}' in string literal`);
+        }
+        this.index++;
+        continue;
+      }
+      if (ch !== undefined && ch.charCodeAt(0) < 0x20) {
+        this.fail("Unescaped control character in string literal");
+      }
+      this.index++;
+    }
+    this.fail("Unterminated string literal", this.source.length);
+  }
+
+  private parseNumber(): void {
+    const match = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(
+      this.source.slice(this.index),
+    );
+    if (!match) this.fail("Invalid number");
+    this.index += match[0].length;
+  }
+}
+
+function formatJsonSyntaxError(
   path: string,
-  schema: z.ZodType<T>,
-): Promise<T | null> {
-  const file = Bun.file(path);
-  if (!(await file.exists())) return null;
+  source: string,
+  issue: JsonSyntaxIssue,
+): string {
+  const index = Math.max(0, Math.min(issue.index, source.length));
+  let line = 1;
+  let column = 1;
+  for (let i = 0; i < index; i++) {
+    if (source[i] === "\n") {
+      line++;
+      column = 1;
+    } else {
+      column++;
+    }
+  }
+  return `Invalid config file ${path}: JSON syntax error at position ${index + 1} (line ${line}, column ${column}): ${issue.message}`;
+}
+
+function parseConfigText(path: string, text: string): unknown {
   try {
-    const raw = await file.json();
-    return schema.parse(raw);
-  } catch {
-    return null;
+    return JSON.parse(text);
+  } catch (err: unknown) {
+    const scanned = new JsonSyntaxScanner(text).scan();
+    if (scanned) {
+      throw new Error(formatJsonSyntaxError(path, text, scanned));
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Invalid config file ${path}: JSON syntax error: ${message}`,
+    );
   }
 }
 
@@ -189,37 +414,69 @@ async function loadJsonFile<T>(
  * Load application configuration from a directory.
  *
  * Reads `config.json` and `apiKeys.json` from the specified directory
- * (or the default `~/.ai-pipe/` directory). Invalid or missing files are
- * silently ignored, returning an empty config.
+ * (or the default `~/.ai-pipe/` directory).
+ *
+ * - A missing `config.json` returns an empty configuration.
+ * - A present `config.json` with invalid JSON or an invalid schema throws an
+ *   error naming the file path, the problem, and (for schema errors) each
+ *   invalid field.
+ * - `apiKeys.json` is intentionally lenient: a missing, unreadable, malformed,
+ *   or schema-invalid file is ignored so a broken key file cannot lock users
+ *   out of their settings. Only valid keys are merged into the config.
  *
  * @param configDir - Optional path to the config directory. Defaults to `~/.ai-pipe/`.
  * @returns The merged configuration object.
  */
 export async function loadConfig(configDir?: string): Promise<Config> {
   const dir = configDir ?? DEFAULT_CONFIG_DIR;
+  const configPath = join(dir, APP.configFile);
+  const apiKeysPath = join(dir, APP.apiKeysFile);
 
-  const [settings, keys] = await Promise.all([
-    loadJsonFile(join(dir, APP.configFile), z.unknown()),
-    loadJsonFile(join(dir, APP.apiKeysFile), ApiKeysSchema),
+  const configFile = Bun.file(configPath);
+  const apiKeysFile = Bun.file(apiKeysPath);
+  const [configExists, apiKeysExists] = await Promise.all([
+    configFile.exists(),
+    apiKeysFile.exists(),
   ]);
 
-  const parsed = ConfigSchema.safeParse(settings);
-  if (!parsed.success) {
-    const issue = parsed.error.issues.find(
-      ({ path }) =>
-        path[0] === "customProviders" ||
-        path[0] === "generation" ||
-        (path[0] === "providers" && path[2] === "generation"),
+  let configData: Config = {};
+  if (configExists) {
+    let configText: string;
+    try {
+      configText = await configFile.text();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Could not read config file ${configPath}: ${message}`);
+    }
+    const parsed = ConfigSchema.safeParse(
+      parseConfigText(configPath, configText),
     );
-    if (issue) {
-      throw new Error(
-        `Invalid config.json setting ${issue.path.join(".")}: ${issue.message}`,
+    if (!parsed.success) {
+      const details = parsed.error.issues
+        .map((issue) => {
+          const field = issue.path.length > 0 ? issue.path.join(".") : "(root)";
+          return `${field}: ${issue.message}`;
+        })
+        .join("; ");
+      throw new Error(`Invalid config file ${configPath}: ${details}`);
+    }
+    configData = parsed.data;
+  }
+
+  let keys: Record<string, string> | null = null;
+  if (apiKeysExists) {
+    try {
+      const parsedKeys = ApiKeysSchema.safeParse(
+        JSON.parse(await apiKeysFile.text()),
       );
+      if (parsedKeys.success) keys = parsedKeys.data;
+    } catch {
+      // apiKeys.json is intentionally lenient; invalid files are ignored.
     }
   }
 
   return {
-    ...(parsed.data ?? {}),
+    ...configData,
     ...(keys ? { apiKeys: keys } : {}),
   };
 }
