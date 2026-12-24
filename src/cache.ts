@@ -34,6 +34,19 @@ export interface CacheKeyParams {
   temperature: number | undefined;
   maxOutputTokens: number | undefined;
   generation?: GenerationSettings;
+  /** Attached image data URLs (or `{ url }` objects), hashed into the cache key. */
+  images?: { url: string }[] | string[];
+}
+
+/** Hash ordered image data URLs so cache keys differ by image content. */
+function hashImages(images: CacheKeyParams["images"]): string | undefined {
+  if (!images || images.length === 0) return undefined;
+  const urls = images.map((image) =>
+    typeof image === "string" ? image : image.url,
+  );
+  return new Bun.CryptoHasher("sha256")
+    .update(JSON.stringify(urls))
+    .digest("hex");
 }
 
 /**
@@ -42,6 +55,7 @@ export interface CacheKeyParams {
  */
 export function buildCacheKey(params: CacheKeyParams): string {
   const hasher = new Bun.CryptoHasher("sha256");
+  const imageHash = hashImages(params.images);
   const keyPayload = {
     model: params.model,
     endpoint: params.endpoint,
@@ -54,6 +68,7 @@ export function buildCacheKey(params: CacheKeyParams): string {
       params.generation && Object.keys(params.generation).length
         ? params.generation
         : undefined,
+    ...(imageHash ? { imageHash } : {}),
   };
   hasher.update(JSON.stringify(keyPayload));
   return hasher.digest("hex");

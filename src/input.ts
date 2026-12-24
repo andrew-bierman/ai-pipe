@@ -1,3 +1,26 @@
+import type { ImagePart, TextPart } from "ai";
+
+/**
+ * Build user message content from prompt text and images.
+ *
+ * Returns the plain text prompt when no images are attached, preserving the
+ * string content shape expected by text-only requests and session history.
+ * When images are present, returns an array of text and image parts with the
+ * prompt text first (omitted when empty) followed by each image data URL.
+ */
+export function buildUserContent(
+  prompt: string,
+  images?: { url: string }[],
+): string | (TextPart | ImagePart)[] {
+  if (!images || images.length === 0) return prompt;
+  const parts: (TextPart | ImagePart)[] = [];
+  if (prompt) parts.push({ type: "text", text: prompt });
+  for (const image of images) {
+    parts.push({ type: "image", image: image.url });
+  }
+  return parts;
+}
+
 /**
  * Load a file's content as a Data URL (base64 encoded).
  * Used for images and other binary attachments.

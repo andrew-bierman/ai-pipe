@@ -2,7 +2,7 @@ import { readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 import { APP } from "./constants.ts";
-import { HistorySchema } from "./index.ts";
+import { type HistoryMessage, HistorySchema } from "./index.ts";
 
 const HOME_DIR = Bun.env.HOME ?? Bun.env.USERPROFILE ?? "";
 const HISTORY_DIR = join(HOME_DIR, APP.configDirName, "history");
@@ -27,6 +27,14 @@ export async function exportSessionJson(sessionName: string): Promise<string> {
   // Parse and re-serialize to ensure valid, formatted JSON
   const raw = JSON.parse(content);
   return JSON.stringify(raw, null, 2);
+}
+
+/** Render message content as Markdown text, summarizing image parts. */
+function formatHistoryContent(message: HistoryMessage): string {
+  if (typeof message.content === "string") return message.content;
+  return message.content
+    .map((part) => (part.type === "text" ? part.text : "[Image attachment]"))
+    .join("\n");
 }
 
 /**
@@ -62,7 +70,7 @@ export async function exportSessionMarkdown(
       message.role.charAt(0).toUpperCase() + message.role.slice(1);
     lines.push(`## ${roleLabel}`);
     lines.push("");
-    lines.push(message.content);
+    lines.push(formatHistoryContent(message));
     lines.push("");
   }
 
