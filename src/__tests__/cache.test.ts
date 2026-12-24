@@ -113,6 +113,47 @@ describe("buildCacheKey", () => {
     });
     expect(key).toMatch(/^[a-f0-9]{64}$/);
   });
+
+  test("different image content produces different keys", () => {
+    const key1 = buildCacheKey({
+      ...baseParams,
+      images: [{ url: "data:image/png;base64,AAA" }],
+    });
+    const key2 = buildCacheKey({
+      ...baseParams,
+      images: [{ url: "data:image/png;base64,BBB" }],
+    });
+    expect(key1).not.toBe(key2);
+  });
+
+  test("same image content produces the same key", () => {
+    const key1 = buildCacheKey({
+      ...baseParams,
+      images: [{ url: "data:image/png;base64,AAA" }],
+    });
+    const key2 = buildCacheKey({
+      ...baseParams,
+      images: [{ url: "data:image/png;base64,AAA" }],
+    });
+    expect(key1).toBe(key2);
+  });
+
+  test("image order affects the key and images differ from no images", () => {
+    const first = { url: "data:image/png;base64,AAA" };
+    const second = { url: "data:image/png;base64,BBB" };
+    const withoutImages = buildCacheKey(baseParams);
+    const oneImage = buildCacheKey({ ...baseParams, images: [first] });
+    const reversed = buildCacheKey({
+      ...baseParams,
+      images: [second, first],
+    });
+    const forward = buildCacheKey({
+      ...baseParams,
+      images: [first, second],
+    });
+    expect(oneImage).not.toBe(withoutImages);
+    expect(forward).not.toBe(reversed);
+  });
 });
 
 // ── CachedResponseSchema ──────────────────────────────────────────────

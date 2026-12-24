@@ -118,10 +118,20 @@ export function isValidSessionName(session: string): boolean {
   return SESSION_NAME_REGEX.test(session);
 }
 
+/** Zod schema for one multimodal content part in conversation history. */
+export const HistoryContentPartSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("text"), text: z.string() }),
+  z.object({
+    type: z.literal("image"),
+    image: z.string(),
+    mediaType: z.string().optional(),
+  }),
+]);
+
 /** Zod schema for a single conversation history message. */
 export const HistoryMessageSchema = z.object({
   role: z.enum(["user", "assistant", "system"]),
-  content: z.string(),
+  content: z.union([z.string(), z.array(HistoryContentPartSchema)]),
 });
 
 /** A single message in the conversation history. */
@@ -546,6 +556,18 @@ async function runAction(
   } else if (opts.mcp) {
     console.error(
       "Error: --mcp requires --agent. Without --agent, there is no --agent-tools allowlist and every MCP tool would be exposed with execute().",
+    );
+    process.exit(1);
+  }
+
+  if (opts.image?.length && (opts.chat || opts.chain || opts.diff)) {
+    const modes = [
+      opts.chat ? "--chat" : null,
+      opts.chain ? "--chain" : null,
+      opts.diff ? "--diff" : null,
+    ].filter((mode): mode is string => mode !== null);
+    console.error(
+      `Error: --image (-i) is not supported with ${modes.join(", ")}.`,
     );
     process.exit(1);
   }
@@ -1032,6 +1054,7 @@ async function runAction(
           temperature,
           maxOutputTokens,
           generation,
+          images,
         })
       : null;
 
@@ -1042,6 +1065,7 @@ async function runAction(
       messages: sessionName ? messages : undefined,
       prompt: sessionName ? undefined : prompt,
       system: sessionName ? undefined : systemPrompt,
+      images,
       temperature,
       maxOutputTokens,
       stream: opts.stream,

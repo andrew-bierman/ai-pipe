@@ -1,10 +1,12 @@
 import {
   generateText,
+  type ImagePart,
   type LanguageModel,
   type ModelMessage,
   RetryError,
   stepCountIs,
   streamText,
+  type TextPart,
   ToolLoopAgent,
   type ToolSet,
 } from "ai";
@@ -18,6 +20,7 @@ import {
   type UsageInfo,
 } from "./cost.ts";
 import { formatOutput, type OutputFormat } from "./formats.ts";
+import { buildUserContent } from "./input.ts";
 import { renderMarkdown } from "./markdown.ts";
 import { getProviderConfigEnvVar, ProviderIdSchema } from "./provider.ts";
 import { printResponseStats } from "./stats.ts";
@@ -172,6 +175,42 @@ export function formatSourcesText(sources: AnySource[]): string {
   return `\n\nSources:\n${lines.join("\n")}`;
 }
 
+/**
+ * Attach image parts to the latest user message in a conversation.
+ * Falls back to appending a new user message when none exists.
+ */
+function attachImagesToUserMessage(
+  messages: ModelMessage[],
+  images: { url: string }[] | undefined,
+): ModelMessage[] {
+  if (!images || images.length === 0) return messages;
+  const imageParts: ImagePart[] = images.map((image) => ({
+    type: "image",
+    image: image.url,
+  }));
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message?.role !== "user") continue;
+    const content = message.content;
+    const existingParts: (TextPart | ImagePart)[] =
+      typeof content === "string"
+        ? content
+          ? [{ type: "text", text: content }]
+          : []
+        : (content as (TextPart | ImagePart)[]);
+    messages[index] = {
+      ...message,
+      content: [...existingParts, ...imageParts],
+    };
+    return messages;
+  }
+  messages.push({
+    role: "user",
+    content: buildUserContent("", images),
+  });
+  return messages;
+}
+
 /** Parameters for the executePrompt helper */
 export interface ExecutePromptParams {
   model: LanguageModel;
@@ -179,6 +218,8 @@ export interface ExecutePromptParams {
   messages?: ModelMessage[];
   prompt?: string;
   system?: string;
+  /** Images to attach to the current user message */
+  images?: { url: string }[];
   temperature: number | undefined;
   maxOutputTokens: number | undefined;
   stream: boolean;
@@ -221,6 +262,7 @@ export async function executePrompt(
     messages,
     prompt,
     system,
+    images,
     temperature,
     maxOutputTokens,
     stream,
@@ -286,10 +328,18 @@ export async function executePrompt(
       ? { tools: tools as Parameters<typeof generateText>[0]["tools"] }
       : {}),
   };
+  const effectiveMessages: ModelMessage[] | undefined =
+    messages !== undefined
+      ? attachImagesToUserMessage(messages, images)
+      : images?.length
+        ? [{ role: "user", content: buildUserContent(prompt ?? "", images) }]
+        : undefined;
   const callOptions =
     messages !== undefined
-      ? { ...baseOptions, messages }
-      : { ...baseOptions, system, prompt: prompt ?? "" };
+      ? { ...baseOptions, messages: effectiveMessages ?? messages }
+      : effectiveMessages
+        ? { ...baseOptions, system, messages: effectiveMessages }
+        : { ...baseOptions, system, prompt: prompt ?? "" };
 
   if (agent || structuredOutput || json || raw || format || !stream) {
     const startedAt = performance.now();
@@ -304,7 +354,11 @@ export async function executePrompt(
             typeof generation?.timeout === "number"
               ? generation.timeout
               : { totalMs: 60_000, ...generation?.timeout },
-        }).generate(messages ? { messages } : { prompt: prompt ?? "" })
+        }).generate(
+          effectiveMessages
+            ? { messages: effectiveMessages }
+            : { prompt: prompt ?? "" },
+        )
       : await generateText(callOptions);
     if (agent && result.finishReason === "tool-calls") {
       throw new Error(

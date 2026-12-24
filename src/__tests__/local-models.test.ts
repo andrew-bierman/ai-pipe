@@ -910,6 +910,187 @@ test("an agent requires explicit tool execution authorization", async () => {
   expect(result.stderr).toContain("--agent-tools allowlist");
 });
 
+test("prompt mode sends attached images in the request body and keys cache by image", async () => {
+  const testHome = await mkdtemp(join(tmpdir(), "ai-pipe-image-"));
+  const firstBytes = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
+  const secondBytes = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 4, 5, 6];
+  const firstImage = join(testHome, "first.png");
+  const secondImage = join(testHome, "second.png");
+  await Bun.write(firstImage, new Uint8Array(firstBytes));
+  await Bun.write(secondImage, new Uint8Array(secondBytes));
+  let count = 0;
+  const { server, requests } = serveModel("/v1/chat/completions", () =>
+    chatCompletion(`Image answer ${++count}`),
+  );
+  const env = { LM_STUDIO_BASE_URL: new URL("/v1", server.url).href };
+  const baseArgs = ["-m", `lmstudio/${MODEL}`, "--no-stream", "Describe"];
+  try {
+    expect(
+      await runCli([...baseArgs, "-i", firstImage], env, { testHome }),
+    ).toEqual({
+      stdout: "Image answer 1\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(
+      await runCli([...baseArgs, "-i", secondImage], env, { testHome }),
+    ).toEqual({
+      stdout: "Image answer 2\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(
+      await runCli([...baseArgs, "-i", firstImage], env, { testHome }),
+    ).toEqual({
+      stdout: "Image answer 1\n",
+      stderr: "",
+      exitCode: 0,
+    });
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0]?.body).toMatchObject({
+      model: MODEL,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Describe" },
+            {
+              type: "image_url",
+              image_url: {
+                url: `data:image/png;base64,${Buffer.from(firstBytes).toString("base64")}`,
+              },
+            },
+          ],
+        },
+      ],
+    });
+    expect(requests[1]?.body).toMatchObject({
+      model: MODEL,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Describe" },
+            {
+              type: "image_url",
+              image_url: {
+                url: `data:image/png;base64,${Buffer.from(secondBytes).toString("base64")}`,
+              },
+            },
+          ],
+        },
+      ],
+    });
+  } finally {
+    await server.stop(true);
+    await rm(testHome, { recursive: true, force: true });
+  }
+});
+
+test("session mode sends attached images and persists multimodal history", async () => {
+  const testHome = await mkdtemp(join(tmpdir(), "ai-pipe-image-session-"));
+  const bytes = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 8, 9];
+  const image = join(testHome, "session.png");
+  await Bun.write(image, new Uint8Array(bytes));
+  let count = 0;
+  const { server, requests } = serveModel("/v1/chat/completions", () =>
+    chatCompletion(`Session answer ${++count}`),
+  );
+  const env = { LM_STUDIO_BASE_URL: new URL("/v1", server.url).href };
+  const imageUrl = `data:image/png;base64,${Buffer.from(bytes).toString("base64")}`;
+  try {
+    expect(
+      await runCli(
+        [
+          "-m",
+          `lmstudio/${MODEL}`,
+          "--no-stream",
+          "-C",
+          "vision",
+          "-i",
+          image,
+          "Describe this",
+        ],
+        env,
+        { testHome },
+      ),
+    ).toEqual({
+      stdout: "Session answer 1\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(
+      await runCli(
+        ["-m", `lmstudio/${MODEL}`, "--no-stream", "-C", "vision", "Follow up"],
+        env,
+        { testHome },
+      ),
+    ).toEqual({
+      stdout: "Session answer 2\n",
+      stderr: "",
+      exitCode: 0,
+    });
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0]?.body).toMatchObject({
+      model: MODEL,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Describe this" },
+            { type: "image_url", image_url: { url: imageUrl } },
+          ],
+        },
+      ],
+    });
+    expect(requests[1]?.body).toMatchObject({
+      model: MODEL,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Describe this" },
+            { type: "image_url", image_url: { url: imageUrl } },
+          ],
+        },
+        { role: "assistant", content: "Session answer 1" },
+        { role: "user", content: "Follow up" },
+      ],
+    });
+  } finally {
+    await server.stop(true);
+    await rm(testHome, { recursive: true, force: true });
+  }
+});
+
+test("image attachments are rejected with --chat, --chain, and --diff", async () => {
+  const testHome = await mkdtemp(join(tmpdir(), "ai-pipe-image-modes-"));
+  const image = join(testHome, "sample.png");
+  await Bun.write(image, new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+  try {
+    for (const [modeArgs, modeName] of [
+      [["--chat"], "--chat"],
+      [["--chain", "chain.json"], "--chain"],
+      [["--diff", "before.txt"], "--diff"],
+    ] as const) {
+      const result = await runCli(
+        ["-m", `lmstudio/${MODEL}`, "-i", image, ...modeArgs, "Hello"],
+        {},
+        { testHome },
+      );
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain(
+        `--image (-i) is not supported with ${modeName}`,
+      );
+    }
+  } finally {
+    await rm(testHome, { recursive: true, force: true });
+  }
+});
+
 test("--tools sends AI SDK v6 inputSchema parameters and surfaces toolCalls in --json", async () => {
   const testHome = await mkdtemp(join(tmpdir(), "ai-pipe-tools-"));
   const toolsPath = join(testHome, "tools.json");
