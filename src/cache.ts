@@ -5,7 +5,18 @@ import { z } from "zod";
 import type { GenerationSettings } from "./config.ts";
 import { APP } from "./constants.ts";
 
-const CACHE_DIR = join(homedir(), APP.configDirName, "cache");
+let cacheDirOverride: string | undefined;
+
+/** Override the cache directory (pass undefined to restore the default). */
+export function setCacheDir(dir: string | undefined): void {
+  cacheDirOverride = dir;
+}
+
+/** Resolve the active cache directory. */
+export function getCacheDir(): string {
+  return cacheDirOverride ?? join(homedir(), APP.configDirName, "cache");
+}
+
 /** Cache TTL is currently fixed at 1 hour. */
 const DEFAULT_TTL_MS = 60 * 60 * 1000; // 1 hour
 
@@ -67,7 +78,7 @@ export async function getCachedResponse(
   key: string,
   ttlMs: number = DEFAULT_TTL_MS,
 ): Promise<CachedResponse | null> {
-  const filePath = join(CACHE_DIR, `${key}.json`);
+  const filePath = join(getCacheDir(), `${key}.json`);
   const file = Bun.file(filePath);
 
   if (!(await file.exists())) {
@@ -102,14 +113,15 @@ export async function setCachedResponse(
   key: string,
   response: Omit<CachedResponse, "timestamp">,
 ): Promise<void> {
-  await mkdir(CACHE_DIR, { recursive: true });
+  const cacheDir = getCacheDir();
+  await mkdir(cacheDir, { recursive: true });
 
   const entry: CachedResponse = {
     ...response,
     timestamp: Date.now(),
   };
 
-  const filePath = join(CACHE_DIR, `${key}.json`);
+  const filePath = join(cacheDir, `${key}.json`);
   await Bun.write(filePath, JSON.stringify(entry, null, 2));
 }
 
@@ -118,12 +130,13 @@ export async function setCachedResponse(
  */
 export async function clearCache(): Promise<number> {
   try {
+    const cacheDir = getCacheDir();
     const glob = new Bun.Glob("*.json");
-    const files = await Array.fromAsync(glob.scan(CACHE_DIR));
+    const files = await Array.fromAsync(glob.scan(cacheDir));
 
     let removed = 0;
     for (const file of files) {
-      const filePath = join(CACHE_DIR, file);
+      const filePath = join(cacheDir, file);
       const { unlink } = await import("node:fs/promises");
       await unlink(filePath);
       removed++;

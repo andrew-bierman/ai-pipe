@@ -909,3 +909,145 @@ test("an agent requires explicit tool execution authorization", async () => {
   expect(result.stdout).toBe("");
   expect(result.stderr).toContain("--agent-tools allowlist");
 });
+
+test("--tools sends AI SDK v6 inputSchema parameters and surfaces toolCalls in --json", async () => {
+  const testHome = await mkdtemp(join(tmpdir(), "ai-pipe-tools-"));
+  const toolsPath = join(testHome, "tools.json");
+  const parameters = {
+    type: "object",
+    properties: { location: { type: "string" } },
+    required: ["location"],
+  };
+  await Bun.write(
+    toolsPath,
+    JSON.stringify({
+      tools: [
+        {
+          name: "getWeather",
+          description: "Get the weather for a location",
+          parameters,
+        },
+      ],
+    }),
+  );
+  const { server, requests } = serveModel("/v1/chat/completions", () =>
+    Response.json({
+      ...COMPLETION,
+      object: "chat.completion",
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: "",
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: {
+                  name: "getWeather",
+                  arguments: JSON.stringify({ location: "Berlin" }),
+                },
+              },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+      usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+    }),
+  );
+  try {
+    const result = await runCli(
+      [
+        "-m",
+        `lmstudio/${MODEL}`,
+        "--json",
+        "--tools",
+        toolsPath,
+        "What is the weather in Berlin?",
+      ],
+      { LM_STUDIO_BASE_URL: new URL("/v1/", server.url).href },
+      { testHome },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.body).toMatchObject({
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "getWeather",
+            description: "Get the weather for a location",
+            parameters,
+          },
+        },
+      ],
+    });
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      model: `lmstudio/${MODEL}`,
+      finishReason: "tool-calls",
+      toolCalls: [
+        expect.objectContaining({
+          toolCallId: "call_1",
+          toolName: "getWeather",
+          input: { location: "Berlin" },
+        }),
+      ],
+    });
+  } finally {
+    await server.stop(true);
+    await rm(testHome, { recursive: true, force: true });
+  }
+});
+
+test("--tools fails loudly when the config file is missing or invalid", async () => {
+  const testHome = await mkdtemp(join(tmpdir(), "ai-pipe-tools-invalid-"));
+  const { server } = serveModel("/v1/chat/completions", () => chatCompletion());
+  const env = { LM_STUDIO_BASE_URL: new URL("/v1/", server.url).href };
+  try {
+    const missing = await runCli(
+      [
+        "-m",
+        `lmstudio/${MODEL}`,
+        "--tools",
+        join(testHome, "missing.json"),
+        "Hello",
+      ],
+      env,
+      { testHome },
+    );
+    expect(missing.exitCode).toBe(1);
+    expect(missing.stdout).toBe("");
+    expect(missing.stderr).toContain("Error: Tools config file not found");
+
+    const invalidPath = join(testHome, "invalid.json");
+    await Bun.write(invalidPath, "not valid json");
+    const invalid = await runCli(
+      ["-m", `lmstudio/${MODEL}`, "--tools", invalidPath, "Hello"],
+      env,
+      { testHome },
+    );
+    expect(invalid.exitCode).toBe(1);
+    expect(invalid.stdout).toBe("");
+    expect(invalid.stderr).toContain("Error: Invalid JSON in tools config");
+
+    const badSchemaPath = join(testHome, "bad-schema.json");
+    await Bun.write(
+      badSchemaPath,
+      JSON.stringify({ tools: [{ name: "broken" }] }),
+    );
+    const badSchema = await runCli(
+      ["-m", `lmstudio/${MODEL}`, "--tools", badSchemaPath, "Hello"],
+      env,
+      { testHome },
+    );
+    expect(badSchema.exitCode).toBe(1);
+    expect(badSchema.stdout).toBe("");
+    expect(badSchema.stderr).toContain("Error: Invalid tools config");
+  } finally {
+    await server.stop(true);
+    await rm(testHome, { recursive: true, force: true });
+  }
+});
