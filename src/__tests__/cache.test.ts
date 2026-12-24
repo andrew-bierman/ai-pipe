@@ -1,18 +1,45 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   buildCacheKey,
   CachedResponseSchema,
   type CacheKeyParams,
   clearCache,
+  getCacheDir,
   getCachedResponse,
+  setCacheDir,
   setCachedResponse,
 } from "../cache.ts";
-import { APP } from "../constants.ts";
 
-// NOTE: These tests use the real cache directory (~/.ai-pipe/cache/) because
-// cache.ts uses a module-level constant for CACHE_DIR that is not injectable.
-// Making it injectable would be a larger refactor. All tests that write to the
-// cache directory clean up after themselves in afterAll hooks.
+const testCacheDir = mkdtempSync(join(tmpdir(), "ai-pipe-cache-test-"));
+
+beforeAll(() => {
+  setCacheDir(testCacheDir);
+});
+
+afterAll(() => {
+  setCacheDir(undefined);
+  rmSync(testCacheDir, { recursive: true, force: true });
+});
+
+describe("cache directory injection", () => {
+  test("uses the injected cache directory", () => {
+    expect(getCacheDir()).toBe(testCacheDir);
+  });
+
+  test("can switch to another directory and restore it", () => {
+    const previous = getCacheDir();
+    const alternate = join(testCacheDir, "alternate");
+    try {
+      setCacheDir(alternate);
+      expect(getCacheDir()).toBe(alternate);
+    } finally {
+      setCacheDir(previous);
+    }
+  });
+});
 
 // ── buildCacheKey ─────────────────────────────────────────────────────
 
@@ -180,24 +207,6 @@ describe("getCachedResponse", () => {
 describe("setCachedResponse + getCachedResponse roundtrip", () => {
   const testKey = `test-roundtrip-${Date.now()}`;
 
-  afterAll(async () => {
-    // Clean up the test file
-    const { homedir } = await import("node:os");
-    const { join } = await import("node:path");
-    const { unlink } = await import("node:fs/promises");
-    const filePath = join(
-      homedir(),
-      APP.configDirName,
-      "cache",
-      `${testKey}.json`,
-    );
-    try {
-      await unlink(filePath);
-    } catch {
-      // ignore
-    }
-  });
-
   test("stores and retrieves a cached response", async () => {
     const responseData = {
       text: "This is a test response",
@@ -223,23 +232,6 @@ describe("setCachedResponse + getCachedResponse roundtrip", () => {
 
 describe("TTL expiration", () => {
   const testKey = `test-ttl-${Date.now()}`;
-
-  afterAll(async () => {
-    const { homedir } = await import("node:os");
-    const { join } = await import("node:path");
-    const { unlink } = await import("node:fs/promises");
-    const filePath = join(
-      homedir(),
-      APP.configDirName,
-      "cache",
-      `${testKey}.json`,
-    );
-    try {
-      await unlink(filePath);
-    } catch {
-      // ignore
-    }
-  });
 
   test("returns null when TTL has expired", async () => {
     const responseData = {

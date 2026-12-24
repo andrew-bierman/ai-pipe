@@ -64,6 +64,17 @@ export const JsonOutputSchema = z.object({
     )
     .optional(),
   reasoning: z.string().nullish(),
+  toolCalls: z
+    .array(
+      z.looseObject({
+        type: z.string().optional(),
+        toolCallId: z.string(),
+        toolName: z.string(),
+        input: z.unknown(),
+        providerExecuted: z.boolean().optional(),
+      }),
+    )
+    .optional(),
   providerMetadata: z.record(z.string(), z.unknown()).optional(),
   response: z
     .object({
@@ -107,6 +118,7 @@ export function buildJsonOutput(
     finishReason: string;
     sources?: AnySource[];
     reasoningText?: string | undefined | null;
+    toolCalls?: JsonOutput["toolCalls"];
     providerMetadata?: Record<string, unknown> | undefined;
     response?: {
       id?: string;
@@ -131,6 +143,9 @@ export function buildJsonOutput(
   const sources = extractSources(result.sources ?? []);
   if (sources) output.sources = sources;
   if (result.reasoningText) output.reasoning = result.reasoningText;
+  if (result.toolCalls && result.toolCalls.length > 0) {
+    output.toolCalls = result.toolCalls;
+  }
   if (
     result.providerMetadata &&
     Object.keys(result.providerMetadata).length > 0

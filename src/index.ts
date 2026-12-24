@@ -86,7 +86,7 @@ import {
   type StructuredOutput,
 } from "./structured-output.ts";
 import { applyTemplate, listTemplates, loadTemplate } from "./templates.ts";
-import { loadToolsConfig } from "./tools.ts";
+import { buildStaticTools, loadToolsConfig } from "./tools.ts";
 import { checkForUpdates } from "./update.ts";
 
 // Session name sanitization: only allow alphanumeric, hyphens, underscores
@@ -960,16 +960,14 @@ async function runAction(
   }
 
   // Load tools from config file if --tools flag is provided
-  const toolConfigs = await loadToolsConfig(opts.tools);
-  const staticTools: Record<string, unknown> =
-    toolConfigs.length > 0
-      ? Object.fromEntries(
-          toolConfigs.map((t) => [
-            t.name,
-            { description: t.description, parameters: t.parameters },
-          ]),
-        )
-      : {};
+  let staticTools: ToolSet = {};
+  try {
+    const toolConfigs = await loadToolsConfig(opts.tools);
+    staticTools = buildStaticTools(toolConfigs);
+  } catch (err: unknown) {
+    console.error(`Error: ${formatError(err)}`);
+    process.exit(1);
+  }
 
   let mcpManager: MCPManager | undefined;
   let pluginManager: PluginManager | undefined;
