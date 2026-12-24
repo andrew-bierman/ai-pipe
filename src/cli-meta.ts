@@ -79,6 +79,10 @@ export const CLI_ARGS = {
     negativeDescription: "Wait for full response, then print",
     default: true,
   },
+  force: {
+    type: "boolean",
+    description: "Overwrite an existing session when using session import",
+  },
   cache: {
     type: "boolean",
     description: "Enable response caching",

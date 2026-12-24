@@ -96,7 +96,7 @@ Store API keys in a file instead of (or in addition to) environment variables.
 }
 ```
 
-Keys must be valid provider names. The full list of valid providers:
+Keys must be valid provider names. Unknown provider keys are skipped with a warning instead of discarding the rest of the file. Malformed JSON in `config.json` or `apiKeys.json` is reported as an error and the file is left untouched. The full list of valid providers:
 
 ```
 openai, anthropic, google, perplexity, xai, mistral, groq, deepseek,

@@ -7,19 +7,10 @@ import {
   CustomProvidersSchema,
   ProviderIdSchema,
   parseModel,
-  SUPPORTED_PROVIDERS,
 } from "./provider.ts";
 
-/** Zod schema for the API keys file. Keys must be valid provider IDs. */
-const ApiKeysSchema = z
-  .record(z.string(), z.string())
-  .refine(
-    (obj) =>
-      Object.keys(obj).every((k) => ProviderIdSchema.safeParse(k).success),
-    {
-      message: `apiKeys keys must be valid providers: ${SUPPORTED_PROVIDERS.join(", ")}`,
-    },
-  );
+/** Zod schema for the API keys file. Unknown provider keys are filtered by loadConfig. */
+const ApiKeysSchema = z.record(z.string(), z.string());
 
 const MillisecondsSchema = z.number().int().positive();
 const GenerationSettingsSchema = z.strictObject({
@@ -420,9 +411,9 @@ function parseConfigText(path: string, text: string): unknown {
  * - A present `config.json` with invalid JSON or an invalid schema throws an
  *   error naming the file path, the problem, and (for schema errors) each
  *   invalid field.
- * - `apiKeys.json` is intentionally lenient: a missing, unreadable, malformed,
- *   or schema-invalid file is ignored so a broken key file cannot lock users
- *   out of their settings. Only valid keys are merged into the config.
+ * - A present `apiKeys.json` with invalid JSON or an invalid schema throws as
+ *   well. Unknown provider keys are skipped with a warning and only the valid
+ *   keys are merged into the config.
  *
  * @param configDir - Optional path to the config directory. Defaults to `~/.ai-pipe/`.
  * @returns The merged configuration object.
@@ -465,13 +456,43 @@ export async function loadConfig(configDir?: string): Promise<Config> {
 
   let keys: Record<string, string> | null = null;
   if (apiKeysExists) {
+    let apiKeysText: string;
     try {
-      const parsedKeys = ApiKeysSchema.safeParse(
-        JSON.parse(await apiKeysFile.text()),
+      apiKeysText = await apiKeysFile.text();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Could not read config file ${apiKeysPath}: ${message}`);
+    }
+    const parsedKeys = ApiKeysSchema.safeParse(
+      parseConfigText(apiKeysPath, apiKeysText),
+    );
+    if (!parsedKeys.success) {
+      const details = parsedKeys.error.issues
+        .map((issue) => {
+          const field = issue.path.length > 0 ? issue.path.join(".") : "(root)";
+          return `${field}: ${issue.message}`;
+        })
+        .join("; ");
+      throw new Error(`Invalid config file ${apiKeysPath}: ${details}`);
+    }
+
+    const validKeys: Record<string, string> = {};
+    const unknownKeys: string[] = [];
+    for (const [key, value] of Object.entries(parsedKeys.data)) {
+      if (ProviderIdSchema.safeParse(key).success) {
+        validKeys[key] = value;
+      } else {
+        unknownKeys.push(key);
+      }
+    }
+    if (unknownKeys.length > 0) {
+      const plural = unknownKeys.length === 1 ? "key" : "keys";
+      console.warn(
+        `Warning: Ignoring unknown provider ${plural} in ${apiKeysPath}: ${unknownKeys.join(", ")}`,
       );
-      if (parsedKeys.success) keys = parsedKeys.data;
-    } catch {
-      // apiKeys.json is intentionally lenient; invalid files are ignored.
+    }
+    if (Object.keys(validKeys).length > 0) {
+      keys = validKeys;
     }
   }
 

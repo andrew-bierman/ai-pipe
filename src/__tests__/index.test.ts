@@ -546,12 +546,12 @@ describe("history loading", () => {
     expect(loaded).toEqual(messages);
   });
 
-  test("handles invalid JSON gracefully", async () => {
+  test("throws on corrupt JSON history instead of treating it as empty", async () => {
     const session = `test-invalid-${uid()}`;
     const path = require("node:path");
-    const tmpdir = require("node:os").tmpdir();
+    const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
     const historyPath = path.join(
-      tmpdir,
+      home,
       ".ai-pipe",
       "history",
       `${session}.json`,
@@ -559,9 +559,56 @@ describe("history loading", () => {
 
     // Create a file with invalid JSON
     await require("bun").write(historyPath, "not valid json {");
+    try {
+      await expect(loadHistory(session)).rejects.toThrow(
+        /Invalid session history file.*JSON syntax error/,
+      );
+    } finally {
+      await require("node:fs/promises").rm(historyPath, { force: true });
+    }
+  });
 
-    const history = await loadHistory(session);
-    expect(history).toEqual([]);
+  test("throws on schema-invalid history instead of treating it as empty", async () => {
+    const session = `test-invalid-schema-${uid()}`;
+    const path = require("node:path");
+    const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
+    const historyPath = path.join(
+      home,
+      ".ai-pipe",
+      "history",
+      `${session}.json`,
+    );
+    await require("bun").write(
+      historyPath,
+      JSON.stringify([{ role: "bogus", content: "x" }]),
+    );
+    try {
+      await expect(loadHistory(session)).rejects.toThrow(
+        /Invalid session history file/,
+      );
+    } finally {
+      await require("node:fs/promises").rm(historyPath, { force: true });
+    }
+  });
+
+  test("saveHistory writes atomically and leaves no temp files", async () => {
+    const session = `test-atomic-${uid()}`;
+    const path = require("node:path");
+    const fs = require("node:fs/promises");
+    const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
+    const historyDir = path.join(home, ".ai-pipe", "history");
+    await saveHistory(session, [{ role: "user", content: "atomic" }]);
+    try {
+      const entries: string[] = await fs.readdir(historyDir);
+      expect(
+        entries.filter((entry) => entry.includes(`${session}.json.tmp-`)),
+      ).toEqual([]);
+      expect(await loadHistory(session)).toEqual([
+        { role: "user", content: "atomic" },
+      ]);
+    } finally {
+      await fs.rm(path.join(historyDir, `${session}.json`), { force: true });
+    }
   });
 });
 

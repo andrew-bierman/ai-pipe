@@ -4,6 +4,7 @@ import { join } from "node:path";
 import * as p from "@clack/prompts";
 import pkg from "../package.json";
 import { APPLE_MODEL_ID, hasAppleFm } from "./apple.ts";
+import { writeFileAtomic } from "./atomic-write.ts";
 import { APP } from "./constants.ts";
 import {
   PROVIDER_ENV_VARS,
@@ -62,6 +63,35 @@ function isSimpleApiKeyProvider(provider: ProviderId): boolean {
 }
 
 /**
+ * Read an existing JSON object file before the wizard touches it. Invalid
+ * files abort setup instead of being silently overwritten.
+ */
+async function readExistingJsonObject(
+  path: string,
+): Promise<Record<string, unknown>> {
+  let content: string;
+  try {
+    content = await Bun.file(path).text();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Could not read config file ${path}: ${message}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Invalid config file ${path}: JSON syntax error: ${message}`,
+    );
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Invalid config file ${path}: expected a JSON object`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/**
  * Run the interactive setup wizard.
  *
  * Guides the user through provider selection, API key entry,
@@ -79,6 +109,20 @@ export async function runInit(): Promise<void> {
   // Check if config already exists
   const configExists = await Bun.file(CONFIG_PATH).exists();
   const apiKeysExist = await Bun.file(API_KEYS_PATH).exists();
+
+  let existingConfig: Record<string, unknown> = {};
+  let existingKeys: Record<string, unknown> = {};
+  try {
+    if (configExists) {
+      existingConfig = await readExistingJsonObject(CONFIG_PATH);
+    }
+    if (apiKeysExist) {
+      existingKeys = await readExistingJsonObject(API_KEYS_PATH);
+    }
+  } catch (err) {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 
   if (configExists || apiKeysExist) {
     const existingFiles: string[] = [];
@@ -250,30 +294,6 @@ export async function runInit(): Promise<void> {
   s.start("Writing configuration files");
 
   try {
-    // Load existing configs if merging
-    let existingConfig: Record<string, unknown> = {};
-    let existingKeys: Record<string, unknown> = {};
-    if (configExists) {
-      try {
-        existingConfig = (await Bun.file(CONFIG_PATH).json()) as Record<
-          string,
-          unknown
-        >;
-      } catch {
-        // If existing config is invalid, start fresh
-      }
-    }
-    if (apiKeysExist) {
-      try {
-        existingKeys = (await Bun.file(API_KEYS_PATH).json()) as Record<
-          string,
-          unknown
-        >;
-      } catch {
-        // If existing keys file is invalid, start fresh
-      }
-    }
-
     const config = {
       ...existingConfig,
       model: defaultModel,
@@ -293,19 +313,15 @@ export async function runInit(): Promise<void> {
       // Best effort
     }
 
-    await Bun.write(CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
+    await writeFileAtomic(CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
 
     if (Object.keys(mergedApiKeys).length > 0) {
-      await Bun.write(
+      // Restrict API keys file permissions (owner read/write only)
+      await writeFileAtomic(
         API_KEYS_PATH,
         `${JSON.stringify(mergedApiKeys, null, 2)}\n`,
+        { mode: 0o600 },
       );
-      // Restrict API keys file permissions (owner read/write only)
-      try {
-        chmodSync(API_KEYS_PATH, 0o600);
-      } catch {
-        // Best effort — may fail on some platforms
-      }
     }
 
     s.stop("Configuration saved!");
