@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  type CalculateCostOptions,
   type CostInfo,
   calculateCost,
   formatCost,
@@ -9,130 +10,155 @@ import {
   parseModelString,
 } from "../cost.ts";
 
+/** Assert that pricing resolves and narrow the nullable return type. */
+function expectPricing(provider: string, modelId: string): ModelPricing {
+  const pricing = getPricing(provider, modelId);
+  expect(pricing).not.toBeNull();
+  if (!pricing) throw new Error(`expected pricing for ${provider}/${modelId}`);
+  return pricing;
+}
+
+/** Look up a known PRICING entry and narrow it for comparisons. */
+function pricingFor(provider: string, modelId: string): ModelPricing {
+  const pricing = PRICING[provider]?.[modelId];
+  if (!pricing) throw new Error(`missing PRICING entry ${provider}/${modelId}`);
+  return pricing;
+}
+
+/** Assert that cost resolves and narrow the nullable return type. */
+function expectCost(options: CalculateCostOptions): CostInfo {
+  const cost = calculateCost(options);
+  expect(cost).not.toBeNull();
+  if (!cost) {
+    throw new Error(`expected cost for ${options.provider}/${options.modelId}`);
+  }
+  return cost;
+}
+
 // ── getPricing ────────────────────────────────────────────────────────
 
 describe("getPricing", () => {
   test("returns exact model pricing for OpenAI", () => {
-    const pricing = getPricing("openai", "gpt-4o");
+    const pricing = expectPricing("openai", "gpt-4o");
     expect(pricing.inputPrice).toBe(2.5);
     expect(pricing.outputPrice).toBe(10.0);
   });
 
   test("returns exact model pricing for Anthropic", () => {
-    const pricing = getPricing("anthropic", "claude-sonnet-4-5");
+    const pricing = expectPricing("anthropic", "claude-sonnet-4-5");
     expect(pricing.inputPrice).toBe(3.0);
     expect(pricing.outputPrice).toBe(15.0);
   });
 
-  test("returns default pricing for unknown model", () => {
-    const pricing = getPricing("openai", "unknown-model");
+  test("selects the longest prefix for a gpt-4o-mini date suffix", () => {
+    const pricing = expectPricing("openai", "gpt-4o-mini-2024-07-18");
+    expect(pricing).toEqual(pricingFor("openai", "gpt-4o-mini"));
+    expect(pricing).not.toEqual(pricingFor("openai", "gpt-4o"));
+    expect(pricing.inputPrice).toBe(0.15);
+    expect(pricing.outputPrice).toBe(0.6);
+  });
+
+  test("selects the longest prefix for another overlapping pair", () => {
+    // "o1" is a prefix of "o1-mini"; the longer key must win.
+    const pricing = expectPricing("openai", "o1-mini-2025-01-01");
+    expect(pricing).toEqual(pricingFor("openai", "o1-mini"));
+    expect(pricing).not.toEqual(pricingFor("openai", "o1"));
+  });
+
+  test("returns null for unknown model on a known provider", () => {
+    expect(getPricing("openai", "totally-unknown-model")).toBeNull();
+    expect(getPricing("openai", "unknown-model")).toBeNull();
+    expect(getPricing("anthropic", "some-new-model-v2")).toBeNull();
+  });
+
+  test("returns null for unknown provider", () => {
+    expect(getPricing("unknown-provider", "some-model")).toBeNull();
+    expect(getPricing("", "model")).toBeNull();
+  });
+
+  test("returns null for default-only providers instead of guessing", () => {
+    expect(getPricing("ollama", "llama3")).toBeNull();
+    expect(getPricing("openrouter", "some-model")).toBeNull();
+    expect(getPricing("huggingface", "some-model")).toBeNull();
+    expect(getPricing("deepinfra", "some-model")).toBeNull();
+    expect(getPricing("azure", "my-deployment")).toBeNull();
+    expect(getPricing("fireworks", "some-model")).toBeNull();
+  });
+
+  test("handles prefix matching for a dated gpt-4o model", () => {
+    const pricing = expectPricing("openai", "gpt-4o-2024-08-06");
+    expect(pricing).toEqual(pricingFor("openai", "gpt-4o"));
+    expect(pricing.inputPrice).toBe(2.5);
+    expect(pricing.outputPrice).toBe(10.0);
+  });
+
+  test("handles exact date-suffixed key", () => {
+    const pricing = expectPricing("openai", "gpt-4o-2024-11-20");
     expect(pricing).toEqual({ inputPrice: 2.5, outputPrice: 10.0 });
   });
 
-  test("returns zero pricing for unknown provider", () => {
-    const pricing = getPricing("unknown-provider", "some-model");
-    expect(pricing).toEqual({ inputPrice: 0, outputPrice: 0 });
-  });
-
-  test("returns Ollama as free (local)", () => {
-    const pricing = getPricing("ollama", "llama3");
-    expect(pricing.inputPrice).toBe(0);
-    expect(pricing.outputPrice).toBe(0);
-  });
-
-  test("handles prefix matching", () => {
-    const pricing = getPricing("openai", "gpt-4o-2024-11-20");
+  test("prefix matching is case-insensitive and prefers the longest key", () => {
+    const pricing = expectPricing("openai", "GPT-4O-2024-11-20");
     expect(pricing).toEqual({ inputPrice: 2.5, outputPrice: 10.0 });
-  });
-
-  test("prefix matching is case-insensitive", () => {
-    const pricing = getPricing("openai", "GPT-4O-2024-11-20");
-    expect(pricing).toEqual({ inputPrice: 2.5, outputPrice: 10.0 });
-  });
-
-  test("returns default pricing when model partially matches no key", () => {
-    const pricing = getPricing("anthropic", "some-new-model-v2");
-    expect(pricing).toEqual({ inputPrice: 3.0, outputPrice: 15.0 });
+    const mini = expectPricing("openai", "GPT-4O-MINI-2024-07-18");
+    expect(mini).toEqual(pricingFor("openai", "gpt-4o-mini"));
   });
 
   test("returns exact model pricing for Google Gemini", () => {
-    const pricing = getPricing("google", "gemini-2.5-pro");
+    const pricing = expectPricing("google", "gemini-2.5-pro");
     expect(pricing.inputPrice).toBe(1.25);
     expect(pricing.outputPrice).toBe(10.0);
   });
 
   test("returns exact model pricing for xAI Grok", () => {
-    const pricing = getPricing("xai", "grok-3");
+    const pricing = expectPricing("xai", "grok-3");
     expect(pricing.inputPrice).toBe(3.0);
     expect(pricing.outputPrice).toBe(15.0);
   });
 
   test("returns exact model pricing for Mistral", () => {
-    const pricing = getPricing("mistral", "mistral-small");
+    const pricing = expectPricing("mistral", "mistral-small");
     expect(pricing.inputPrice).toBe(0.1);
     expect(pricing.outputPrice).toBe(0.5);
   });
 
-  test("returns free pricing for Mistral open-mistral-7b", () => {
-    const pricing = getPricing("mistral", "open-mistral-7b");
+  test("returns exact free pricing for Mistral open-mistral-7b", () => {
+    const pricing = expectPricing("mistral", "open-mistral-7b");
     expect(pricing.inputPrice).toBe(0.0);
     expect(pricing.outputPrice).toBe(0.0);
   });
 
   test("returns exact model pricing for Groq", () => {
-    const pricing = getPricing("groq", "llama-3.1-8b-instant");
+    const pricing = expectPricing("groq", "llama-3.1-8b-instant");
     expect(pricing.inputPrice).toBe(0.04);
     expect(pricing.outputPrice).toBe(0.04);
   });
 
   test("returns exact model pricing for DeepSeek reasoner", () => {
-    const pricing = getPricing("deepseek", "deepseek-reasoner");
+    const pricing = expectPricing("deepseek", "deepseek-reasoner");
     expect(pricing.inputPrice).toBe(0.55);
     expect(pricing.outputPrice).toBe(2.19);
   });
 
   test("returns exact model pricing for Cohere command-r-plus", () => {
-    const pricing = getPricing("cohere", "command-r-plus");
+    const pricing = expectPricing("cohere", "command-r-plus");
     expect(pricing.inputPrice).toBe(3.0);
     expect(pricing.outputPrice).toBe(15.0);
   });
 
   test("returns exact model pricing for Perplexity sonar-pro", () => {
-    const pricing = getPricing("perplexity", "sonar-pro");
+    const pricing = expectPricing("perplexity", "sonar-pro");
     expect(pricing.inputPrice).toBe(5.0);
     expect(pricing.outputPrice).toBe(20.0);
   });
 
   test("returns exact model pricing for TogetherAI Llama", () => {
-    const pricing = getPricing(
+    const pricing = expectPricing(
       "togetherai",
       "meta-llama/Llama-3.3-70b-Instruct",
     );
     expect(pricing.inputPrice).toBe(0.9);
     expect(pricing.outputPrice).toBe(0.9);
-  });
-
-  test("returns zero pricing for OpenRouter default (routing-dependent)", () => {
-    const pricing = getPricing("openrouter", "some-model");
-    expect(pricing.inputPrice).toBe(0.0);
-    expect(pricing.outputPrice).toBe(0.0);
-  });
-
-  test("returns zero pricing for HuggingFace", () => {
-    const pricing = getPricing("huggingface", "some-model");
-    expect(pricing.inputPrice).toBe(0.0);
-    expect(pricing.outputPrice).toBe(0.0);
-  });
-
-  test("returns default pricing for DeepInfra unknown model", () => {
-    const pricing = getPricing("deepinfra", "some-model");
-    expect(pricing.inputPrice).toBe(0.3);
-    expect(pricing.outputPrice).toBe(0.6);
-  });
-
-  test("returns empty string provider as zero pricing", () => {
-    const pricing = getPricing("", "model");
-    expect(pricing).toEqual({ inputPrice: 0, outputPrice: 0 });
   });
 
   for (const provider of [
@@ -162,7 +188,7 @@ describe("getPricing", () => {
 
 describe("calculateCost", () => {
   test("calculates cost for OpenAI GPT-4o", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: { inputTokens: 1000, outputTokens: 2000 },
@@ -173,7 +199,7 @@ describe("calculateCost", () => {
   });
 
   test("calculates cost for Anthropic Claude", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "anthropic",
       modelId: "claude-sonnet-4-5",
       usage: { inputTokens: 5000, outputTokens: 10000 },
@@ -184,7 +210,7 @@ describe("calculateCost", () => {
   });
 
   test("handles zero tokens", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: { inputTokens: 0, outputTokens: 0 },
@@ -193,7 +219,7 @@ describe("calculateCost", () => {
   });
 
   test("handles missing usage gracefully", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: {},
@@ -203,17 +229,26 @@ describe("calculateCost", () => {
     expect(cost.outputTokens).toBe(0);
   });
 
-  test("handles Ollama (free) correctly", () => {
+  test("returns null for Ollama default-only provider", () => {
     const cost = calculateCost({
       provider: "ollama",
       modelId: "llama3",
+      usage: { inputTokens: 100000, outputTokens: 100000 },
+    });
+    expect(cost).toBeNull();
+  });
+
+  test("handles explicitly free model correctly", () => {
+    const cost = expectCost({
+      provider: "mistral",
+      modelId: "open-mistral-7b",
       usage: { inputTokens: 100000, outputTokens: 100000 },
     });
     expect(cost.totalCost).toBe(0);
   });
 
   test("returns correct token counts", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "groq",
       modelId: "llama-3.3-70b-versatile",
       usage: { inputTokens: 5000, outputTokens: 7500 },
@@ -222,7 +257,19 @@ describe("calculateCost", () => {
     expect(cost.outputTokens).toBe(7500);
   });
 
-  test("handles unknown provider with tokens", () => {
+  test("returns null for unknown model on known provider (no guessed cost)", () => {
+    const cost = calculateCost({
+      provider: "openai",
+      modelId: "totally-unknown-model",
+      usage: {
+        inputTokens: 1000,
+        outputTokens: 1000,
+      },
+    });
+    expect(cost).toBeNull();
+  });
+
+  test("returns null for unknown provider with tokens", () => {
     const cost = calculateCost({
       provider: "nonexistent",
       modelId: "model",
@@ -231,15 +278,22 @@ describe("calculateCost", () => {
         outputTokens: 1000,
       },
     });
-    expect(cost.inputCost).toBe(0);
-    expect(cost.outputCost).toBe(0);
-    expect(cost.totalCost).toBe(0);
-    expect(cost.inputTokens).toBe(1000);
-    expect(cost.outputTokens).toBe(1000);
+    expect(cost).toBeNull();
+  });
+
+  test("uses the longest prefix pricing for dated gpt-4o-mini", () => {
+    const cost = expectCost({
+      provider: "openai",
+      modelId: "gpt-4o-mini-2024-07-18",
+      usage: { inputTokens: 1_000_000, outputTokens: 1_000_000 },
+    });
+    expect(cost.inputCost).toBeCloseTo(0.15, 5);
+    expect(cost.outputCost).toBeCloseTo(0.6, 5);
+    expect(cost.totalCost).toBeCloseTo(0.75, 5);
   });
 
   test("handles undefined inputTokens but defined outputTokens", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: {
@@ -253,7 +307,7 @@ describe("calculateCost", () => {
   });
 
   test("handles defined inputTokens but undefined outputTokens", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: {
@@ -267,7 +321,7 @@ describe("calculateCost", () => {
   });
 
   test("calculates cost for Google Gemini Flash (cheap model)", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "google",
       modelId: "gemini-2.5-flash",
       usage: {
@@ -280,7 +334,7 @@ describe("calculateCost", () => {
   });
 
   test("calculates cost for 1M tokens exactly", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: {
@@ -294,7 +348,7 @@ describe("calculateCost", () => {
   });
 
   test("handles very small token counts", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: {
@@ -308,7 +362,7 @@ describe("calculateCost", () => {
   });
 
   test("handles very large token counts", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: {
@@ -613,7 +667,7 @@ describe("Cost Calculation Integration", () => {
       outputTokens,
       maxTotalCost,
     } of testCases) {
-      const cost = calculateCost({
+      const cost = expectCost({
         provider,
         modelId,
         usage: { inputTokens, outputTokens },
@@ -623,13 +677,13 @@ describe("Cost Calculation Integration", () => {
   });
 
   test("cost is proportional to token count", () => {
-    const cost1 = calculateCost({
+    const cost1 = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: { inputTokens: 1000, outputTokens: 1000 },
     });
 
-    const cost2 = calculateCost({
+    const cost2 = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: { inputTokens: 2000, outputTokens: 2000 },
@@ -639,7 +693,7 @@ describe("Cost Calculation Integration", () => {
   });
 
   test("Anthropic is more expensive than Groq for same token count", () => {
-    const anthropicCost = calculateCost({
+    const anthropicCost = expectCost({
       provider: "anthropic",
       modelId: "claude-sonnet-4-5",
       usage: {
@@ -647,7 +701,7 @@ describe("Cost Calculation Integration", () => {
         outputTokens: 10000,
       },
     });
-    const groqCost = calculateCost({
+    const groqCost = expectCost({
       provider: "groq",
       modelId: "llama-3.3-70b-versatile",
       usage: {
@@ -658,7 +712,7 @@ describe("Cost Calculation Integration", () => {
     expect(anthropicCost.totalCost).toBeGreaterThan(groqCost.totalCost);
   });
 
-  test("Ollama is always free regardless of token count", () => {
+  test("default-only Ollama returns null regardless of token count", () => {
     const cost = calculateCost({
       provider: "ollama",
       modelId: "any-model",
@@ -667,12 +721,24 @@ describe("Cost Calculation Integration", () => {
         outputTokens: 10_000_000,
       },
     });
-    expect(cost.totalCost).toBe(0);
+    expect(cost).toBeNull();
+  });
+
+  test("Unknown model does not report a guessed positive cost", () => {
+    const cost = calculateCost({
+      provider: "openai",
+      modelId: "totally-unknown-model",
+      usage: {
+        inputTokens: 10_000_000,
+        outputTokens: 10_000_000,
+      },
+    });
+    expect(cost).toBeNull();
   });
 
   test("output cost is typically higher than input cost per token", () => {
     // For most providers, output is more expensive than input
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: {
@@ -687,7 +753,7 @@ describe("Cost Calculation Integration", () => {
     const { provider, modelId } = parseModelString(
       "anthropic/claude-sonnet-4-5",
     );
-    const cost = calculateCost({
+    const cost = expectCost({
       provider,
       modelId,
       usage: {
@@ -701,7 +767,7 @@ describe("Cost Calculation Integration", () => {
   });
 
   test("formatCost + calculateCost integration for zero usage", () => {
-    const cost = calculateCost({
+    const cost = expectCost({
       provider: "openai",
       modelId: "gpt-4o",
       usage: {},
