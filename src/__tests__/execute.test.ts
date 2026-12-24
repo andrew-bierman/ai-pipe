@@ -50,12 +50,12 @@ describe("displayCostIfEnabled", () => {
     try {
       displayCostIfEnabled({
         usage: { inputTokens: 100, outputTokens: 50 },
-        modelString: "openai:gpt-4o",
+        modelString: "openai/gpt-4o",
         showCost: false,
       });
       displayCostIfEnabled({
         usage: undefined,
-        modelString: "openai:gpt-4o",
+        modelString: "openai/gpt-4o",
         showCost: true,
       });
       expect(spy).not.toHaveBeenCalled();
@@ -69,7 +69,7 @@ describe("displayCostIfEnabled", () => {
     try {
       displayCostIfEnabled({
         usage: { inputTokens: 1000, outputTokens: 500 },
-        modelString: "openai:gpt-4o",
+        modelString: "openai/gpt-4o",
         showCost: true,
       });
       expect(spy).toHaveBeenCalledTimes(1);
@@ -86,14 +86,14 @@ describe("checkBudget", () => {
     try {
       checkBudget({
         usage: { inputTokens: 1000, outputTokens: 500 },
-        modelString: "openai:gpt-4o",
+        modelString: "openai/gpt-4o",
         budget: 10,
       });
       expect(spy).not.toHaveBeenCalled();
 
       checkBudget({
         usage: { inputTokens: 1_000_000, outputTokens: 500_000 },
-        modelString: "openai:gpt-4o",
+        modelString: "openai/gpt-4o",
         budget: 0.001,
       });
       expect(spy).toHaveBeenCalledTimes(1);

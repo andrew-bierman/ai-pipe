@@ -1,12 +1,6 @@
 /** Number of tokens per pricing unit (pricing is per 1M tokens) */
 const TOKENS_PER_UNIT = 1_000_000;
 
-/** Default pricing for unknown providers/models */
-const ZERO_PRICING: ModelPricing = Object.freeze({
-  inputPrice: 0,
-  outputPrice: 0,
-});
-
 /** Cost decimal precision for formatting */
 const COST_DECIMAL_PLACES = 4;
 
@@ -21,15 +15,16 @@ export interface ModelPricing {
   readonly outputPrice: number;
 }
 
-/** Map of model IDs to their pricing. Each provider should include a "default" entry. */
+/** Map of model IDs to their pricing. */
 export type ProviderPricing = Record<string, ModelPricing>;
 
 /**
  * Provider pricing registry.
  *
- * Maps provider IDs to per-model pricing. Each provider should include a
- * "default" entry used as a fallback when an exact or prefix model match
- * is not found. Prices are in USD per 1M tokens (as of Feb 2025).
+ * Maps provider IDs to per-model pricing. Prices are in USD per 1M tokens
+ * (as of Feb 2025). "default" entries are kept for reference only and are
+ * never used as a fallback by {@link getPricing}; unknown models resolve to
+ * null so callers can tell that pricing is unavailable.
  */
 export const PRICING: Record<string, ProviderPricing> = {
   openai: {
@@ -163,19 +158,24 @@ export interface UsageInfo {
 /**
  * Look up pricing for a specific provider and model.
  *
- * Resolution order: exact model ID match, then prefix match (e.g.,
- * "gpt-4o-2024-11-20" matches the "gpt-4o" entry), then the provider's
- * "default" entry, then zero pricing as a final fallback.
+ * Resolution order: exact model ID match, then the longest matching prefix
+ * key excluding "default" (case-insensitive, e.g.,
+ * "gpt-4o-mini-2024-07-18" matches "gpt-4o-mini" rather than "gpt-4o").
+ * Provider "default" entries and zero pricing are never used as fallbacks.
  *
  * @param provider - Provider ID (e.g., "openai", "anthropic").
  * @param modelId - Model identifier within the provider (e.g., "gpt-4o").
- * @returns The resolved pricing for the model.
+ * @returns The resolved pricing for the model, or null if the provider or
+ * model is unknown.
  */
-export function getPricing(provider: string, modelId: string): ModelPricing {
+export function getPricing(
+  provider: string,
+  modelId: string,
+): ModelPricing | null {
   const providerPricing = PRICING[provider];
 
   if (!providerPricing) {
-    return ZERO_PRICING;
+    return null;
   }
 
   // Try exact model match first
@@ -183,22 +183,23 @@ export function getPricing(provider: string, modelId: string): ModelPricing {
     return providerPricing[modelId];
   }
 
-  // Try prefix match (e.g., "gpt-4o-2024-11-20" matches "gpt-4o")
+  // Try the longest matching prefix key (case-insensitive), excluding "default"
+  const normalizedModelId = modelId.toLowerCase();
+  let bestMatch: ModelPricing | null = null;
+  let bestKeyLength = 0;
   for (const [key, pricing] of Object.entries(providerPricing)) {
+    const normalizedKey = key.toLowerCase();
+    if (normalizedKey === "default") continue;
     if (
-      key !== "default" &&
-      modelId.toLowerCase().startsWith(key.toLowerCase())
+      normalizedModelId.startsWith(normalizedKey) &&
+      normalizedKey.length > bestKeyLength
     ) {
-      return pricing;
+      bestMatch = pricing;
+      bestKeyLength = normalizedKey.length;
     }
   }
 
-  // Return default pricing if available
-  if (providerPricing.default) {
-    return providerPricing.default;
-  }
-
-  return ZERO_PRICING;
+  return bestMatch;
 }
 
 export interface CalculateCostOptions {
@@ -212,14 +213,19 @@ export interface CalculateCostOptions {
  * Breaking change (pre-1.0): signature changed from positional args to object param.
  *
  * @param options - Object containing provider, modelId, and usage.
- * @returns A breakdown of input cost, output cost, and total cost.
+ * @returns A breakdown of input cost, output cost, and total cost, or null
+ * when pricing is unavailable for the provider/model.
  */
 export function calculateCost({
   provider,
   modelId,
   usage,
-}: CalculateCostOptions): CostInfo {
+}: CalculateCostOptions): CostInfo | null {
   const pricing = getPricing(provider, modelId);
+  if (!pricing) {
+    return null;
+  }
+
   const inputTokens = usage.inputTokens ?? 0;
   const outputTokens = usage.outputTokens ?? 0;
 
