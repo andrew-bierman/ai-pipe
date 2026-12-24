@@ -1,9 +1,13 @@
 import { chmodSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+
+import { z } from "zod";
 
 import { writeFileAtomic } from "./atomic-write.ts";
+import { ConfigSchema } from "./config.ts";
 import { APP } from "./constants.ts";
 import {
+  acceptsConfigApiKey,
   PROVIDER_ENV_VARS,
   PROVIDER_OPTIONAL_ENV_VARS,
   SUPPORTED_PROVIDERS,
@@ -11,8 +15,6 @@ import {
 
 const HOME_DIR = Bun.env.HOME ?? Bun.env.USERPROFILE ?? "";
 const CONFIG_DIR = join(HOME_DIR, APP.configDirName);
-const CONFIG_PATH = join(CONFIG_DIR, APP.configFile);
-const API_KEYS_PATH = join(CONFIG_DIR, APP.apiKeysFile);
 
 /**
  * Known API key provider IDs. When `configSet` receives one of these
@@ -52,9 +54,13 @@ async function readJsonFile(path: string): Promise<Record<string, unknown>> {
 }
 
 /**
- * Ensure the config directory exists with restricted permissions (0o700).
+ * Ensure the default config directory exists with restricted permissions.
+ *
+ * A directory chosen with --config belongs to the user, so its permissions
+ * are left alone. Missing directories are created owner-only on write.
  */
-function ensureConfigDir(): void {
+function ensureConfigDir(configDir: string): void {
+  if (configDir !== CONFIG_DIR) return;
   if (!HOME_DIR) {
     console.error(
       "Error: HOME or USERPROFILE environment variable is not set.",
@@ -70,84 +76,105 @@ function ensureConfigDir(): void {
   }
 }
 
-/**
- * Write an object to a JSON file, creating parent directories as needed.
- * If the file is apiKeys.json, it is written with restricted permissions (0o600).
- */
+/** Write an object to an owner-only JSON file in the config directory. */
 async function writeJsonFile(
   path: string,
   data: Record<string, unknown>,
 ): Promise<void> {
-  ensureConfigDir();
-  await writeFileAtomic(path, `${JSON.stringify(data, null, 2)}\n`, {
-    // Restrict permissions on sensitive files (API keys)
-    ...(path === API_KEYS_PATH ? { mode: 0o600 } : {}),
-  });
+  ensureConfigDir(dirname(path));
+  await writeFileAtomic(path, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 /**
- * Set a nested value in an object using dot-notation.
- *
- * Example: `setNestedValue(obj, "providers.anthropic.temperature", 0.5)`
- * creates the nested structure if it does not exist.
+ * Split a dot-notation key. A backslash keeps a dot literal, so
+ * `aliases.gpt-4\.1` addresses the alias "gpt-4.1".
+ */
+function parseKeyPath(keyPath: string): string[] {
+  const keys = keyPath
+    .split(/(?<!\\)\./)
+    .map((part) => part.replaceAll("\\.", "."));
+  if (keys.includes("")) {
+    throw new Error(`Invalid config key "${keyPath}": empty path segment.`);
+  }
+  const unsafe = keys.find((key) =>
+    ["__proto__", "constructor", "prototype"].includes(key),
+  );
+  if (unsafe) {
+    throw new Error(
+      `Invalid config key "${keyPath}": "${unsafe}" is reserved.`,
+    );
+  }
+  return keys;
+}
+
+/** Find the ConfigSchema node at a key path, rejecting unknown settings. */
+function findSettingSchema(keyPath: string, keys: string[]): z.core.$ZodType {
+  let schema: z.core.$ZodType = ConfigSchema;
+  for (const key of keys) {
+    schema = unwrapOptional(schema);
+    if (schema instanceof z.ZodUnion) {
+      schema =
+        schema.options.find((option) => option instanceof z.ZodObject) ??
+        schema;
+    }
+    if (schema instanceof z.ZodObject) {
+      const next: z.core.$ZodType | undefined = Object.hasOwn(schema.shape, key)
+        ? schema.shape[key]
+        : undefined;
+      if (!next) {
+        throw new Error(
+          `Unknown config key "${keyPath}". Expected one of these in place of "${key}": ${Object.keys(schema.shape).join(", ")}. Use "\\." for a literal dot in a name.`,
+        );
+      }
+      schema = next;
+    } else if (schema instanceof z.ZodRecord) {
+      schema = schema.valueType;
+    } else if (!(schema instanceof z.ZodLazy)) {
+      // z.json() is lazy and accepts any nesting; other leaves have no children.
+      throw new Error(
+        `Unknown config key "${keyPath}": "${key}" is not a setting. Use "\\." for a literal dot in a name.`,
+      );
+    }
+  }
+  return unwrapOptional(schema);
+}
+
+function unwrapOptional(schema: z.core.$ZodType): z.core.$ZodType {
+  return schema instanceof z.ZodOptional ? schema.unwrap() : schema;
+}
+
+/**
+ * Set a value at a key path, creating missing parent objects.
  */
 function setNestedValue(
   obj: Record<string, unknown>,
-  keyPath: string,
+  keys: string[],
   value: unknown,
 ): void {
-  const keys = keyPath.split(".");
-  let current: Record<string, unknown> = obj;
-  for (let i = 0; i < keys.length - 1; i++) {
-    const key = keys[i] as string;
-    if (
-      current[key] === undefined ||
-      typeof current[key] !== "object" ||
-      current[key] === null
-    ) {
+  let current = obj;
+  for (const key of keys.slice(0, -1)) {
+    const child = current[key];
+    if (typeof child !== "object" || child === null || Array.isArray(child)) {
       current[key] = {};
     }
     current = current[key] as Record<string, unknown>;
   }
-  const lastKey = keys[keys.length - 1] as string;
-  current[lastKey] = value;
+  current[keys.at(-1) as string] = value;
 }
 
 /**
- * Coerce a string value to the appropriate type for known config keys.
- *
- * - "temperature" keys -> number (validated 0-2)
- * - "maxOutputTokens" keys -> integer (validated positive)
- * - "true"/"false" -> boolean
- * - Otherwise kept as string
+ * Convert a command-line value for the setting it is assigned to. String
+ * settings keep the text as typed; others are read as JSON when possible.
  */
-function coerceValue(key: string, raw: string): unknown {
-  const lastKey = key.split(".").pop() ?? key;
-
-  if (lastKey === "temperature") {
-    const n = Number.parseFloat(raw);
-    if (Number.isNaN(n) || n < APP.temperature.min || n > APP.temperature.max) {
-      throw new Error(
-        `Invalid temperature "${raw}". Must be a number between ${APP.temperature.min} and ${APP.temperature.max}.`,
-      );
-    }
-    return n;
+function coerceValue(schema: z.core.$ZodType, raw: string): unknown {
+  if (schema instanceof z.ZodString) return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    // JSON has no ".5" or "+1"; accept them for numbers.
+    const number = Number(raw);
+    return raw.trim() && Number.isFinite(number) ? number : raw;
   }
-
-  if (lastKey === "maxOutputTokens") {
-    const n = Number.parseInt(raw, 10);
-    if (Number.isNaN(n) || n <= 0 || !Number.isInteger(Number(raw))) {
-      throw new Error(
-        `Invalid maxOutputTokens "${raw}". Must be a positive integer.`,
-      );
-    }
-    return n;
-  }
-
-  if (raw === "true") return true;
-  if (raw === "false") return false;
-
-  return raw;
 }
 
 /**
@@ -156,26 +183,51 @@ function coerceValue(key: string, raw: string): unknown {
  * - If the key matches a known provider ID (e.g., "openai"), the value
  *   is treated as an API key and written to `apiKeys.json`.
  * - Otherwise the key/value is written to `config.json`, supporting
- *   dot-notation for nested keys.
+ *   dot-notation for nested keys. The resulting file is validated first, so
+ *   an unknown key or invalid value leaves it unchanged.
  *
  * @param key - The config key (e.g., "model", "temperature", "providers.anthropic.temperature", or a provider ID for API keys).
  * @param value - The string value to set.
+ * @param configDir - Config directory. Defaults to `~/.ai-pipe/`.
  */
-export async function configSet(key: string, value: string): Promise<void> {
+export async function configSet(
+  key: string,
+  value: string,
+  configDir: string = CONFIG_DIR,
+): Promise<void> {
   // If the key is a known provider, treat the value as an API key
   if (API_KEY_PROVIDERS.has(key)) {
-    const apiKeys = await readJsonFile(API_KEYS_PATH);
+    if (!acceptsConfigApiKey(key)) {
+      throw new Error(
+        `"${key}" does not use a single API key. Set its credentials with environment variables instead; run "ai-pipe --providers" to see which ones.`,
+      );
+    }
+    const apiKeysPath = getApiKeysPath(configDir);
+    const apiKeys = await readJsonFile(apiKeysPath);
     apiKeys[key] = value;
-    await writeJsonFile(API_KEYS_PATH, apiKeys);
-    console.log(`API key for "${key}" saved to ${API_KEYS_PATH}`);
+    await writeJsonFile(apiKeysPath, apiKeys);
+    console.log(`API key for "${key}" saved to ${apiKeysPath}`);
     return;
   }
 
-  const coerced = coerceValue(key, value);
-  const config = await readJsonFile(CONFIG_PATH);
-  setNestedValue(config, key, coerced);
-  await writeJsonFile(CONFIG_PATH, config);
-  console.log(`Set "${key}" = ${JSON.stringify(coerced)} in ${CONFIG_PATH}`);
+  const keys = parseKeyPath(key);
+  const coerced = coerceValue(findSettingSchema(key, keys), value);
+  const configFilePath = getConfigPath(configDir);
+  const config = await readJsonFile(configFilePath);
+  setNestedValue(config, keys, coerced);
+
+  const result = ConfigSchema.safeParse(config);
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.message}`)
+      .join("; ");
+    throw new Error(
+      `Cannot set "${key}" to ${JSON.stringify(coerced)}; ${configFilePath} was not changed. ${details}`,
+    );
+  }
+
+  await writeJsonFile(configFilePath, config);
+  console.log(`Set "${key}" = ${JSON.stringify(coerced)} in ${configFilePath}`);
 }
 
 /**
@@ -194,12 +246,14 @@ export function maskApiKey(key: string): string {
  * Reads both `config.json` and `apiKeys.json`, masks API key values,
  * and prints a clean, readable output with aligned columns.
  */
-export async function configShow(): Promise<void> {
-  const config = await readJsonFile(CONFIG_PATH);
-  const apiKeys = await readJsonFile(API_KEYS_PATH);
+export async function configShow(
+  configDir: string = CONFIG_DIR,
+): Promise<void> {
+  const config = await readJsonFile(getConfigPath(configDir));
+  const apiKeys = await readJsonFile(getApiKeysPath(configDir));
 
   console.log(`\n  ai-pipe configuration\n`);
-  console.log(`  Config directory: ${CONFIG_DIR}`);
+  console.log(`  Config directory: ${configDir}`);
   console.log("");
 
   // Separate aliases from other settings to display in their own section
@@ -308,10 +362,15 @@ function formatValue(value: unknown): string {
  * Reset config.json to an empty object.
  *
  * @param skipConfirmation - If true, skip the confirmation prompt (for testing).
+ * @param configDir - Config directory. Defaults to `~/.ai-pipe/`.
  */
-export async function configReset(skipConfirmation = false): Promise<void> {
+export async function configReset(
+  skipConfirmation = false,
+  configDir: string = CONFIG_DIR,
+): Promise<void> {
+  const configFilePath = getConfigPath(configDir);
   // Refuse to overwrite an existing config.json that cannot be parsed.
-  await readJsonFile(CONFIG_PATH);
+  await readJsonFile(configFilePath);
 
   if (!skipConfirmation) {
     process.stdout.write(
@@ -329,15 +388,15 @@ export async function configReset(skipConfirmation = false): Promise<void> {
     }
   }
 
-  await writeJsonFile(CONFIG_PATH, {});
-  console.log(`Config reset. ${CONFIG_PATH} is now empty.`);
+  await writeJsonFile(configFilePath, {});
+  console.log(`Config reset. ${configFilePath} is now empty.`);
 }
 
 /**
  * Print the path to the config directory.
  */
-export function configPath(): void {
-  console.log(CONFIG_DIR);
+export function configPath(configDir: string = CONFIG_DIR): void {
+  console.log(configDir);
 }
 
 /**
@@ -350,23 +409,27 @@ export function getConfigDir(): string {
 /**
  * Get the config file path (for use in other modules).
  */
-export function getConfigPath(): string {
-  return CONFIG_PATH;
+export function getConfigPath(configDir: string = CONFIG_DIR): string {
+  return join(configDir, APP.configFile);
 }
 
 /**
  * Get the API keys file path (for use in other modules).
  */
-export function getApiKeysPath(): string {
-  return API_KEYS_PATH;
+export function getApiKeysPath(configDir: string = CONFIG_DIR): string {
+  return join(configDir, APP.apiKeysFile);
 }
 
 /**
  * Handle config subcommands from CLI args.
  *
  * @param args - The positional arguments after "config" (e.g., ["set", "model", "openai/gpt-4o"]).
+ * @param configDir - Config directory from --config. Defaults to `~/.ai-pipe/`.
  */
-export async function handleConfigCommand(args: string[]): Promise<void> {
+export async function handleConfigCommand(
+  args: string[],
+  configDir: string = CONFIG_DIR,
+): Promise<void> {
   const subcommand = args[0];
 
   try {
@@ -380,17 +443,17 @@ export async function handleConfigCommand(args: string[]): Promise<void> {
           );
           process.exit(1);
         }
-        await configSet(key, value);
+        await configSet(key, value, configDir);
         break;
       }
       case "show":
-        await configShow();
+        await configShow(configDir);
         break;
       case "reset":
-        await configReset();
+        await configReset(false, configDir);
         break;
       case "path":
-        configPath();
+        configPath(configDir);
         break;
       default:
         console.error(

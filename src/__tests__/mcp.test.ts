@@ -208,12 +208,6 @@ describe("MCPManager", () => {
     expect(Object.keys(tools)).toHaveLength(0);
   });
 
-  test("getToolSummary returns empty array when no servers connected", async () => {
-    const manager = new MCPManager();
-    const summary = await manager.getToolSummary();
-    expect(summary).toEqual([]);
-  });
-
   test("close succeeds with no servers", async () => {
     const manager = new MCPManager();
     await manager.close();

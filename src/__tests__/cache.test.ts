@@ -1,5 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  utimesSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -27,6 +34,19 @@ afterAll(() => {
 describe("cache directory injection", () => {
   test("uses the injected cache directory", () => {
     expect(getCacheDir()).toBe(testCacheDir);
+  });
+
+  test("defaults to the isolated test home", () => {
+    const previous = getCacheDir();
+    try {
+      setCacheDir(undefined);
+      expect(getCacheDir()).toBe(
+        join(process.env.HOME ?? "", ".ai-pipe", "cache"),
+      );
+      expect(getCacheDir()).toContain("ai-pipe-test-home-");
+    } finally {
+      setCacheDir(previous);
+    }
   });
 
   test("can switch to another directory and restore it", () => {
@@ -262,6 +282,43 @@ describe("TTL expiration", () => {
     const cached = await getCachedResponse(testKey, 60 * 60 * 1000);
     expect(cached).not.toBeNull();
     expect(cached?.text).toBe("Fresh response");
+  });
+});
+
+// ── File hygiene ─────────────────────────────────────────────────────
+
+describe("cache files", () => {
+  const response = {
+    text: "private",
+    usage: {},
+    finishReason: "stop",
+    model: "test/model",
+  };
+
+  test("are owner-only, tightening an existing directory", async () => {
+    chmodSync(testCacheDir, 0o755);
+    await setCachedResponse("private", response);
+    expect(statSync(testCacheDir).mode & 0o777).toBe(0o700);
+    expect(statSync(join(testCacheDir, "private.json")).mode & 0o777).toBe(
+      0o600,
+    );
+  });
+
+  test("expired entries and stale temp files are pruned on write", async () => {
+    const twoHoursAgo = Date.now() / 1000 - 7200;
+    const stale = ["old.json", "old.json.tmp-1-2-3"].map((name) =>
+      join(testCacheDir, name),
+    );
+    const unrelated = join(testCacheDir, "notes.txt");
+    for (const path of [...stale, unrelated]) {
+      await Bun.write(path, "{}");
+      utimesSync(path, twoHoursAgo, twoHoursAgo);
+    }
+    await setCachedResponse("fresh", response);
+
+    expect(stale.some((path) => existsSync(path))).toBe(false);
+    expect(existsSync(unrelated)).toBe(true);
+    expect((await getCachedResponse("fresh"))?.text).toBe("private");
   });
 });
 

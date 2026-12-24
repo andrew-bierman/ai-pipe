@@ -5,8 +5,13 @@ import { join } from "node:path";
 import { generateText } from "ai";
 import { loadConfig } from "../config.ts";
 import {
+  acceptsConfigApiKey,
+  getMissingProviderEnvVars,
+  getModelCacheScope,
   getModelEndpoint,
   getProviderConfigEnvVar,
+  getProviderCredentialSets,
+  getProviderEndpoint,
   MissingProviderEnvError,
   ModelStringSchema,
   PROVIDER_ENV_VARS,
@@ -217,9 +222,6 @@ describe("SUPPORTED_PROVIDERS", () => {
       "huggingface",
       "cerebras",
       "gateway",
-      "luma",
-      "fal",
-      "replicate",
     ];
     for (const p of expected) {
       expect(SUPPORTED_PROVIDERS).toContain(p);
@@ -254,7 +256,7 @@ describe("PROVIDER_ENV_VARS", () => {
     openrouter: ["OPENROUTER_API_KEY"],
     azure: ["AZURE_AI_API_KEY"],
     togetherai: ["TOGETHERAI_API_KEY"],
-    bedrock: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
+    bedrock: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"],
     vertex: ["GOOGLE_VERTEX_PROJECT", "GOOGLE_VERTEX_LOCATION"],
     ollama: [],
     lmstudio: [],
@@ -264,9 +266,6 @@ describe("PROVIDER_ENV_VARS", () => {
     deepinfra: ["DEEPINFRA_API_KEY"],
     cerebras: ["CEREBRAS_API_KEY"],
     gateway: ["AI_GATEWAY_API_KEY"],
-    luma: ["LUMA_API_KEY"],
-    fal: ["FAL_API_KEY"],
-    replicate: ["REPLICATE_API_TOKEN"],
   };
 
   for (const [provider, envVars] of Object.entries(expected)) {
@@ -480,7 +479,7 @@ describe("resolveModel", () => {
     {
       provider: "bedrock",
       model: "bedrock/anthropic.claude-sonnet-4-2025-02-19",
-      envVars: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
+      envVars: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"],
       expectedModelId: "anthropic.claude-sonnet-4-2025-02-19",
     },
     {
@@ -576,6 +575,8 @@ describe("resolveModel", () => {
   test("throws MissingProviderEnvError with all missing vars for multi-var provider", () => {
     delete process.env.AWS_ACCESS_KEY_ID;
     delete process.env.AWS_SECRET_ACCESS_KEY;
+    delete process.env.AWS_REGION;
+    delete process.env.AWS_BEARER_TOKEN_BEDROCK;
     let caught: unknown;
     expect(() => {
       try {
@@ -591,9 +592,12 @@ describe("resolveModel", () => {
     expect(err.missingVars).toEqual([
       "AWS_ACCESS_KEY_ID",
       "AWS_SECRET_ACCESS_KEY",
+      "AWS_REGION",
     ]);
     expect(err.message).toContain("export AWS_ACCESS_KEY_ID=<your-key>");
     expect(err.message).toContain("export AWS_SECRET_ACCESS_KEY=<your-key>");
+    expect(err.message).toContain("AWS_BEARER_TOKEN_BEDROCK + AWS_REGION");
+    expect(err.message).toContain("SSO");
     expect(err.message).not.toContain("~/.ai-pipe/apiKeys.json");
   });
 
@@ -900,6 +904,111 @@ describe("provider credential resolution", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("alternative credential sets", () => {
+  const originalEnv = { ...process.env };
+  afterEach(() => {
+    process.env = { ...originalEnv };
+  });
+
+  test("any complete set satisfies the provider", () => {
+    const missing = getMissingProviderEnvVars;
+    const keys = { AWS_ACCESS_KEY_ID: "id", AWS_SECRET_ACCESS_KEY: "secret" };
+    expect(missing("bedrock", { ...keys, AWS_REGION: "r" })).toEqual([]);
+    expect(
+      missing("bedrock", { AWS_BEARER_TOKEN_BEDROCK: "t", AWS_REGION: "r" }),
+    ).toEqual([]);
+    expect(missing("bedrock", keys)).toEqual(["AWS_REGION"]);
+    expect(missing("bedrock", { AWS_BEARER_TOKEN_BEDROCK: "t" })).toEqual([
+      "AWS_REGION",
+    ]);
+    expect(missing("bedrock", { AWS_REGION: "r" })).toEqual([
+      "AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY",
+    ]);
+    expect(missing("vertex", { GOOGLE_VERTEX_API_KEY: "k" })).toEqual([]);
+    expect(missing("vertex", { GOOGLE_VERTEX_PROJECT: "p" })).toEqual([
+      "GOOGLE_VERTEX_LOCATION",
+    ]);
+    expect(getProviderCredentialSets("openai")).toEqual([["OPENAI_API_KEY"]]);
+  });
+
+  test("bedrock sends the bearer token to the configured region", async () => {
+    for (const name of [
+      "AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY",
+      "AWS_ENDPOINT_URL",
+      "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    ])
+      delete process.env[name];
+    process.env.AWS_BEARER_TOKEN_BEDROCK = "bedrock-token";
+    process.env.AWS_REGION = "eu-west-1";
+    const request = requireRequest(
+      await captureModelRequest(resolveModel("bedrock/test-model")),
+    );
+    expect(request.url).toStartWith(
+      "https://bedrock-runtime.eu-west-1.amazonaws.com/",
+    );
+    expect(request.headers.get("authorization")).toBe("Bearer bedrock-token");
+  });
+
+  test("vertex sends an express-mode API key without project or location", async () => {
+    delete process.env.GOOGLE_VERTEX_PROJECT;
+    delete process.env.GOOGLE_VERTEX_LOCATION;
+    process.env.GOOGLE_VERTEX_API_KEY = "vertex-key";
+    const request = requireRequest(
+      await captureModelRequest(resolveModel("vertex/gemini-test")),
+    );
+    expect(request.url).toStartWith("https://aiplatform.googleapis.com/");
+    expect(request.headers.get("x-goog-api-key")).toBe("vertex-key");
+  });
+
+  test("providers without a single key take no apiKeys.json entry", () => {
+    for (const provider of ["bedrock", "vertex"] as const) {
+      expect(acceptsConfigApiKey(provider)).toBe(false);
+      expect(getProviderConfigEnvVar(provider)).toBeUndefined();
+    }
+    expect(acceptsConfigApiKey("openai")).toBe(true);
+  });
+
+  test("image-only providers are unknown", () => {
+    for (const provider of ["luma", "fal", "replicate"]) {
+      expect(() => resolveModel(`${provider}/model`)).toThrow(
+        UnknownProviderError,
+      );
+    }
+  });
+});
+
+describe("cache scope", () => {
+  const originalEnv = { ...process.env };
+  afterEach(() => {
+    process.env = { ...originalEnv };
+  });
+
+  test.each([
+    ["openai", "OPENAI_BASE_URL"],
+    ["anthropic", "ANTHROPIC_BASE_URL"],
+    ["azure", "AZURE_BASE_URL"],
+    ["azure", "AZURE_RESOURCE_NAME"],
+    ["bedrock", "AWS_REGION"],
+    ["bedrock", "AWS_ENDPOINT_URL"],
+    ["bedrock", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME"],
+    ["vertex", "GOOGLE_VERTEX_PROJECT"],
+    ["vertex", "GOOGLE_VERTEX_LOCATION"],
+  ])("%s cache scope follows %s", (provider, envVar) => {
+    delete process.env.GOOGLE_VERTEX_API_KEY;
+    delete process.env[envVar];
+    const unset = getModelCacheScope(`${provider}/m`)?.endpoint;
+    process.env[envVar] = "one";
+    const one = getModelCacheScope(`${provider}/m`)?.endpoint;
+    process.env[envVar] = "two";
+    const two = getModelCacheScope(`${provider}/m`)?.endpoint;
+    expect(new Set([unset, one, two]).size).toBe(3);
+    // Diagnostics and model listing must not see the cache-only identity.
+    expect(getProviderEndpoint(provider)?.endpoint).toBeUndefined();
   });
 });
 

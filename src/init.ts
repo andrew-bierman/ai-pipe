@@ -7,6 +7,8 @@ import { APPLE_MODEL_ID, hasAppleFm } from "./apple.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { APP } from "./constants.ts";
 import {
+  formatCredentialSets,
+  getProviderCredentialSets,
   PROVIDER_ENV_VARS,
   PROVIDER_OPTIONAL_ENV_VARS,
   type ProviderId,
@@ -46,9 +48,6 @@ const PROVIDER_LABELS: Record<ProviderId, string> = {
   deepinfra: "DeepInfra",
   cerebras: "Cerebras",
   gateway: "Vercel AI Gateway",
-  luma: "Luma",
-  fal: "fal.ai",
-  replicate: "Replicate",
 };
 
 /**
@@ -229,9 +228,8 @@ export async function runInit(): Promise<void> {
         `Start your local server before making requests. See the provider guide for ${PROVIDER_LABELS[provider]} endpoint and authentication settings.`,
       );
     } else {
-      const envVars = PROVIDER_ENV_VARS[provider];
       p.log.info(
-        `${PROVIDER_LABELS[provider]} requires environment variables: ${envVars.join(", ")}\nSet them in your shell profile (e.g., ~/.bashrc or ~/.zshrc).`,
+        `${PROVIDER_LABELS[provider]} requires environment variables: ${formatCredentialSets(getProviderCredentialSets(provider))}\nSet them in your shell profile (e.g., ~/.bashrc or ~/.zshrc).`,
       );
     }
   }

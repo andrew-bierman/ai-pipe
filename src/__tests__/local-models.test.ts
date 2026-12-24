@@ -1083,7 +1083,7 @@ test("image attachments are rejected with --chat, --chain, and --diff", async ()
       expect(result.exitCode).toBe(1);
       expect(result.stdout).toBe("");
       expect(result.stderr).toContain(
-        `--image (-i) is not supported with ${modeName}`,
+        `${modeName} does not support --image (-i)`,
       );
     }
   } finally {

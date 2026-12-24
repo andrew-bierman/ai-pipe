@@ -1,9 +1,13 @@
 import { generateText, type LanguageModel } from "ai";
 import { z } from "zod";
 
-import { type Config, getGenerationSettings, resolveAlias } from "./config.ts";
+import { checkCompletion } from "./completion.ts";
+import { type Config, resolveAlias } from "./config.ts";
+import type { UsageInfo } from "./cost.ts";
+import { type RequestOptions, resolveRequestOptions } from "./options.ts";
 import { resolveModel } from "./provider.ts";
 import { printResponseStats } from "./stats.ts";
+import { sanitizeForTerminal } from "./terminal.ts";
 
 /**
  * Zod schema for a single chain step.
@@ -32,12 +36,30 @@ export interface ChainOptions {
   defaultModel: LanguageModel;
   defaultModelString: string;
   config: Config;
+  /** Command-line overrides. They apply to every step. */
   temperature?: number;
   maxOutputTokens?: number;
   maxRetries?: number;
   /** Print intermediate outputs to stderr. */
   verbose?: boolean;
   showStats?: boolean;
+  abortSignal?: AbortSignal;
+}
+
+/** The outcome of a completed chain. */
+export interface ChainResult {
+  /** Output of the last step. */
+  text: string;
+  /** Model used by the last step. */
+  model: string;
+  finishReason: string;
+  /** Token counts summed over every step. */
+  usage: Pick<UsageInfo, "inputTokens" | "outputTokens" | "totalTokens">;
+}
+
+/** Add token counts, keeping "unknown" when no step reported a value. */
+function addTokens(a?: number, b?: number): number | undefined {
+  return a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
 }
 
 /**
@@ -48,21 +70,44 @@ export interface ChainOptions {
  * are supported via the `model` field in each chain step.
  *
  * @param options - Chain execution options.
- * @returns The final output text from the last step.
+ * Every model is resolved before the first call, so a missing key in a later
+ * step fails before any request is paid for.
+ *
+ * @returns The last step's output and the usage of the whole chain.
  */
-export async function executeChain(options: ChainOptions): Promise<string> {
-  let currentInput = options.initialInput;
-
-  for (let i = 0; i < options.steps.length; i++) {
-    const step = options.steps[i] as ChainStep;
-    const prompt = step.prompt.replace(/\{\{input\}\}/g, () => currentInput);
-
+export async function executeChain(
+  options: ChainOptions,
+): Promise<ChainResult> {
+  const steps = options.steps.map((step) => {
     const modelString = step.model
       ? resolveAlias(options.config, step.model)
       : options.defaultModelString;
-    const model = step.model
-      ? resolveModel(modelString, options.config.customProviders)
-      : options.defaultModel;
+    const requestOptions: RequestOptions = resolveRequestOptions(
+      modelString,
+      {
+        temperature: options.temperature,
+        maxOutputTokens: options.maxOutputTokens,
+        retries: options.maxRetries,
+      },
+      options.config,
+    );
+    return {
+      ...step,
+      modelString,
+      requestOptions,
+      model: step.model
+        ? resolveModel(modelString, options.config.customProviders)
+        : options.defaultModel,
+    };
+  });
+
+  let currentInput = options.initialInput;
+  let finishReason = "stop";
+  let usage: ChainResult["usage"] = {};
+
+  for (const [i, step] of steps.entries()) {
+    const { model, modelString, requestOptions } = step;
+    const prompt = step.prompt.replace(/\{\{input\}\}/g, () => currentInput);
 
     if (options.verbose) {
       process.stderr.write(
@@ -72,13 +117,19 @@ export async function executeChain(options: ChainOptions): Promise<string> {
 
     const startedAt = performance.now();
     const result = await generateText({
-      ...getGenerationSettings(options.config, modelString, options.maxRetries),
+      ...requestOptions,
       model,
-      system: step.system,
+      system: step.system ?? requestOptions.system,
       prompt,
-      temperature: options.temperature,
-      maxOutputTokens: options.maxOutputTokens,
+      abortSignal: options.abortSignal,
     });
+    checkCompletion({ ...result, label: `Step ${i + 1}` });
+    finishReason = result.finishReason;
+    usage = {
+      inputTokens: addTokens(usage.inputTokens, result.usage.inputTokens),
+      outputTokens: addTokens(usage.outputTokens, result.usage.outputTokens),
+      totalTokens: addTokens(usage.totalTokens, result.usage.totalTokens),
+    };
 
     if (options.showStats) {
       printResponseStats({
@@ -90,11 +141,18 @@ export async function executeChain(options: ChainOptions): Promise<string> {
     currentInput = result.text;
 
     if (options.verbose) {
-      process.stderr.write(`   ✓ ${currentInput.slice(0, 80)}...\n`);
+      process.stderr.write(
+        `   ✓ ${sanitizeForTerminal(currentInput.slice(0, 80), process.stderr)}...\n`,
+      );
     }
   }
 
-  return currentInput;
+  return {
+    text: currentInput,
+    model: steps.at(-1)?.modelString ?? options.defaultModelString,
+    finishReason,
+    usage,
+  };
 }
 
 /**

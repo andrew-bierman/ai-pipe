@@ -1,12 +1,10 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null
 import { join } from "node:path";
-import type { ModelMessage, ToolSet } from "ai";
+import type { ToolSet } from "ai";
 import { defineCommand, renderUsage, runMain, showUsage } from "citty";
-import { z } from "zod";
 
 import pkg from "../package.json";
-import { writeFileAtomic } from "./atomic-write.ts";
-import { buildCacheKey } from "./cache.ts";
+import { buildCacheKey, clearCache } from "./cache.ts";
 import { executeChain, loadChainConfig } from "./chain.ts";
 import { startChat } from "./chat.ts";
 import { CLI_ARGS, CLI_SUBCOMMANDS } from "./cli-meta.ts";
@@ -15,20 +13,20 @@ import {
   type Config,
   DEFAULT_CONFIG_DIR,
   getGenerationSettings,
-  getProviderDefaults,
   listRoles,
   loadRole,
   resolveAlias,
 } from "./config.ts";
 import { handleConfigCommand } from "./config-commands.ts";
 import { APP } from "./constants.ts";
-import { parseModelString } from "./cost.ts";
+import { getPricing, parseModelString } from "./cost.ts";
 import {
   type DiffOptions,
   formatDiffJson,
   formatDiffResults,
   runDiff,
 } from "./diff.ts";
+import { loadEnvFile } from "./env-file.ts";
 import {
   type AnySource,
   buildJsonOutput,
@@ -56,19 +54,22 @@ import { detectLocalModels, listModels } from "./models.ts";
 import {
   type CLIOptions,
   CLIOptionsSchema,
+  findFlagConflict,
+  findUnknownFlags,
   loadCliConfig,
   parseRepeatableFlag,
+  type RequestOptions,
   resolveOptions,
-  resolveSamplingOptions,
+  resolveRequestOptions,
 } from "./options.ts";
 import { PluginManager } from "./plugins.ts";
 import {
   getModelCacheScope,
   getProviderApiKeyEnvVars,
   getProviderConfigEnvVar,
+  getProviderCredentialSets,
   getProviderEndpoint,
   PROVIDER_ENV_VAR_ALTERNATIVES,
-  PROVIDER_ENV_VARS,
   PROVIDER_OPTIONAL_ENV_VARS,
   ProviderIdSchema,
   printProviders,
@@ -78,68 +79,30 @@ import {
   deleteSession,
   exportSessionJson,
   exportSessionMarkdown,
+  type HistoryMessage,
+  HistoryMessageSchema,
+  HistorySchema,
   importSession,
   listSessions,
+  loadHistory,
+  type OpenSession,
+  openSession,
+  sanitizeSessionName,
+  saveHistory,
 } from "./session.ts";
 import { printResponseStats } from "./stats.ts";
 import {
   loadStructuredOutput,
   type StructuredOutput,
 } from "./structured-output.ts";
-import { applyTemplate, listTemplates, loadTemplate } from "./templates.ts";
+import {
+  listTemplates,
+  loadTemplate,
+  renderPromptTemplate,
+} from "./templates.ts";
+import { sanitizeForTerminal } from "./terminal.ts";
 import { buildStaticTools, loadToolsConfig } from "./tools.ts";
 import { checkForUpdates } from "./update.ts";
-
-// Session name sanitization: only allow alphanumeric, hyphens, underscores
-const SESSION_NAME_REGEX = /^[A-Za-z0-9_-]+$/;
-
-/**
- * Sanitize a session name by replacing invalid characters with underscores.
- *
- * Only alphanumeric characters, hyphens, and underscores are preserved.
- * All other characters are replaced with "_" to prevent directory traversal
- * and filesystem issues.
- *
- * @param session - The raw session name to sanitize.
- * @returns A sanitized session name safe for use as a filename.
- */
-export function sanitizeSessionName(session: string): string {
-  return session.replace(/[^A-Za-z0-9_-]/g, "_");
-}
-
-/**
- * Check whether a session name contains only valid characters.
- *
- * Valid characters: A-Z, a-z, 0-9, hyphens, and underscores.
- *
- * @param session - The session name to validate.
- * @returns `true` if the session name is valid, `false` otherwise.
- */
-export function isValidSessionName(session: string): boolean {
-  return SESSION_NAME_REGEX.test(session);
-}
-
-/** Zod schema for one multimodal content part in conversation history. */
-export const HistoryContentPartSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("text"), text: z.string() }),
-  z.object({
-    type: z.literal("image"),
-    image: z.string(),
-    mediaType: z.string().optional(),
-  }),
-]);
-
-/** Zod schema for a single conversation history message. */
-export const HistoryMessageSchema = z.object({
-  role: z.enum(["user", "assistant", "system"]),
-  content: z.union([z.string(), z.array(HistoryContentPartSchema)]),
-});
-
-/** A single message in the conversation history. */
-export type HistoryMessage = z.infer<typeof HistoryMessageSchema>;
-
-/** Zod schema for validating a full conversation history (array of messages). */
-export const HistorySchema = z.array(HistoryMessageSchema);
 
 export {
   type AnySource,
@@ -150,12 +113,18 @@ export {
   CLIOptionsSchema,
   extractSources,
   formatSourcesText,
+  type HistoryMessage,
+  HistoryMessageSchema,
+  HistorySchema,
   type JsonOutput,
   JsonOutputSchema,
   loadAsDataUrl,
+  loadHistory,
   readFiles,
   readImages,
   resolveOptions,
+  sanitizeSessionName,
+  saveHistory,
 };
 
 /**
@@ -271,7 +240,7 @@ Commands:
         format === "md"
           ? await exportSessionMarkdown(name)
           : await exportSessionJson(name);
-      process.stdout.write(output);
+      process.stdout.write(sanitizeForTerminal(output));
     } catch (err: unknown) {
       console.error(
         `Error: ${err instanceof Error ? err.message : String(err)}`,
@@ -355,79 +324,6 @@ Commands:
 }
 
 const HOME_DIR = Bun.env.HOME ?? Bun.env.USERPROFILE ?? "";
-if (!HOME_DIR) {
-  console.warn(
-    "Warning: Neither HOME nor USERPROFILE environment variable is set. History paths may not resolve correctly.",
-  );
-}
-const HISTORY_DIR = join(HOME_DIR, ".ai-pipe", "history");
-
-function getHistoryPath(session: string): string {
-  return join(HISTORY_DIR, `${session}.json`);
-}
-
-/**
- * Load conversation history for a named session from disk.
- *
- * History is stored as JSON in `~/.ai-pipe/history/<session>.json`.
- * Returns an empty array if the file does not exist. Throws when the file
- * exists but cannot be read, contains invalid JSON, or fails Zod validation,
- * so callers never silently overwrite a corrupt session history.
- *
- * @param session - The sanitized session name.
- * @returns An array of conversation messages, or an empty array for a new session.
- */
-export async function loadHistory(session: string): Promise<ModelMessage[]> {
-  const path = getHistoryPath(session);
-  const file = Bun.file(path);
-  if (!(await file.exists())) {
-    return [];
-  }
-  let content: string;
-  try {
-    content = await file.text();
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Could not read session history file ${path}: ${message}`);
-  }
-  let raw: unknown;
-  try {
-    raw = JSON.parse(content);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Invalid session history file ${path}: JSON syntax error: ${message}`,
-    );
-  }
-  const result = HistorySchema.safeParse(raw);
-  if (!result.success) {
-    const details = result.error.issues
-      .map((issue) => {
-        const field = issue.path.length > 0 ? issue.path.join(".") : "(root)";
-        return `${field}: ${issue.message}`;
-      })
-      .join("; ");
-    throw new Error(`Invalid session history file ${path}: ${details}`);
-  }
-  return result.data as ModelMessage[];
-}
-
-/**
- * Save conversation history for a named session to disk.
- *
- * Creates the history directory (`~/.ai-pipe/history/`) if it does not exist.
- * The session file is written as pretty-printed JSON.
- *
- * @param session - The sanitized session name.
- * @param messages - The full conversation history to persist.
- */
-export async function saveHistory(
-  session: string,
-  messages: ModelMessage[],
-): Promise<void> {
-  const path = getHistoryPath(session);
-  await writeFileAtomic(path, JSON.stringify(messages, null, 2));
-}
 
 export interface VerboseConfigDiagnosticsInput {
   configDir: string;
@@ -514,7 +410,11 @@ export function formatModelDiagnostics({
       : ["none required"];
   } else if (builtIn.success) {
     const alternatives = PROVIDER_ENV_VAR_ALTERNATIVES[builtIn.data];
-    const requiredGroups = PROVIDER_ENV_VARS[builtIn.data].map((v) =>
+    const sets = getProviderCredentialSets(builtIn.data);
+    const isSet = (v: string) => apiKeyEnvVars.has(v) || Boolean(env[v]);
+    // Report a complete set if there is one, or else the documented default.
+    const requiredSet = sets.find((set) => set.every(isSet)) ?? sets[0] ?? [];
+    const requiredGroups = requiredSet.map((v) =>
       alternatives?.includes(v) ? alternatives : [v],
     );
     const optional = PROVIDER_OPTIONAL_ENV_VARS[builtIn.data] ?? [];
@@ -547,6 +447,87 @@ export function formatModelDiagnostics({
   }
   lines.push(`[verbose] Credentials: ${credentials.join(", ")}`, "");
   return lines.join("\n");
+}
+
+/**
+ * Copy keys from apiKeys.json into process.env, where the SDKs read them.
+ * Variables that are already set win.
+ *
+ * @returns The variables that were filled in.
+ */
+function injectApiKeys(config: Config): Set<string> {
+  const injected = new Set<string>();
+  for (const [provider, key] of Object.entries(config.apiKeys ?? {})) {
+    const providerId = ProviderIdSchema.safeParse(provider);
+    if (!providerId.success) continue;
+    const keyVar = getProviderConfigEnvVar(providerId.data);
+    const accepted = getProviderApiKeyEnvVars(providerId.data);
+    if (keyVar && !accepted.some((envVar) => Boolean(process.env[envVar]))) {
+      process.env[keyVar] = key;
+      injected.add(keyVar);
+    }
+  }
+  return injected;
+}
+
+/** Print an error and exit with status 1. */
+function fail(message: string): never {
+  console.error(`Error: ${message}`);
+  process.exit(1);
+}
+
+/** A budget is meaningless for a model whose price is not known. */
+function assertPriced(modelString: string): void {
+  const { provider, modelId } = parseModelString(modelString);
+  if (!getPricing(provider, modelId)) {
+    throw new Error(
+      `--budget cannot be used with ${modelString} because its price is unknown.`,
+    );
+  }
+}
+
+/** Exit codes that shells use for a process ended by a signal. */
+const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143 } as const;
+
+/**
+ * Run a request that stops cleanly on Ctrl+C, SIGTERM, or a closed pipe.
+ *
+ * Aborting instead of exiting lets `finally` blocks close MCP servers and
+ * plugins. A second signal uses the default behavior and ends the process.
+ *
+ * @returns Whether the request finished without being interrupted.
+ */
+async function runInterruptible(
+  run: (signal: AbortSignal) => Promise<void>,
+): Promise<boolean> {
+  const controller = new AbortController();
+  let exitCode: number | undefined;
+  const interrupt = (code: number) => {
+    exitCode ??= code;
+    controller.abort(new Error("Interrupted."));
+  };
+  const onInt = () => interrupt(SIGNAL_EXIT_CODES.SIGINT);
+  const onTerm = () => interrupt(SIGNAL_EXIT_CODES.SIGTERM);
+  // A reader such as `head` closing the pipe is not an error.
+  const onStdoutError = (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE") throw error;
+    interrupt(0);
+  };
+  process.once("SIGINT", onInt);
+  process.once("SIGTERM", onTerm);
+  process.stdout.on("error", onStdoutError);
+  try {
+    await run(controller.signal);
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+  } finally {
+    process.off("SIGINT", onInt);
+    process.off("SIGTERM", onTerm);
+    // The stdout listener stays: a broken pipe can be reported after the run.
+  }
+  if (exitCode === undefined) return true;
+  process.exitCode = exitCode;
+  return false;
 }
 
 async function runAction(
@@ -587,21 +568,15 @@ async function runAction(
     process.exit(1);
   }
 
-  if (opts.image?.length && (opts.chat || opts.chain || opts.diff)) {
-    const modes = [
-      opts.chat ? "--chat" : null,
-      opts.chain ? "--chain" : null,
-      opts.diff ? "--diff" : null,
-    ].filter((mode): mode is string => mode !== null);
-    console.error(
-      `Error: --image (-i) is not supported with ${modes.join(", ")}.`,
-    );
-    process.exit(1);
-  }
+  const conflict = findFlagConflict(opts, promptArgs.length > 0);
+  if (conflict) fail(conflict);
+
+  const configDir = opts.config ?? DEFAULT_CONFIG_DIR;
 
   // Handle info flags first
   if (opts.providers) {
     const config = await loadCliConfig(opts.config);
+    injectApiKeys(config);
     printProviders(config.customProviders);
     return;
   }
@@ -618,11 +593,11 @@ async function runAction(
 
   // List available roles
   if (opts.roles) {
-    const roles = await listRoles();
-    const rolesDir = `~/${APP.configDirName}/roles/`;
+    const roles = await listRoles(configDir);
+    const rolesDir = join(configDir, "roles", "/");
     if (roles.length === 0) {
       console.log(`No roles found. Create role files in ${rolesDir}`);
-      console.log(`Example: ${rolesDir}reviewer.txt`);
+      console.log(`Example: ${rolesDir}reviewer.md`);
     } else {
       console.log("Available roles:");
       for (const role of roles) {
@@ -634,8 +609,8 @@ async function runAction(
 
   // List available templates
   if (opts.templates) {
-    const templates = await listTemplates();
-    const templatesDir = `~/${APP.configDirName}/templates/`;
+    const templates = await listTemplates(configDir);
+    const templatesDir = join(configDir, "templates", "/");
     if (templates.length === 0) {
       console.log(
         `No templates found. Create template files in ${templatesDir}`,
@@ -673,26 +648,9 @@ async function runAction(
     }
   }
 
-  const configDir = opts.config ?? DEFAULT_CONFIG_DIR;
   const config = await loadCliConfig(opts.config);
 
-  // Inject config API keys into process.env (env vars take precedence)
-  const apiKeyEnvVars = new Set<string>();
-  if (config.apiKeys) {
-    for (const [provider, key] of Object.entries(config.apiKeys)) {
-      const providerId = ProviderIdSchema.safeParse(provider);
-      if (!providerId.success) continue;
-      const keyVar = getProviderConfigEnvVar(providerId.data);
-      const acceptedEnvVars = getProviderApiKeyEnvVars(providerId.data);
-      if (
-        keyVar &&
-        !acceptedEnvVars.some((envVar) => Boolean(process.env[envVar]))
-      ) {
-        process.env[keyVar] = key;
-        apiKeyEnvVars.add(keyVar);
-      }
-    }
-  }
+  const apiKeyEnvVars = injectApiKeys(config);
 
   if (opts.verbose) {
     const [configLoaded, apiKeysLoaded] = await Promise.all([
@@ -729,15 +687,15 @@ async function runAction(
 
   // Apply template if --template is set
   if (opts.template) {
-    const templateContent = await loadTemplate(opts.template);
-    if (templateContent) {
-      prompt = applyTemplate(templateContent, { input: prompt });
+    const templateContent = await loadTemplate(opts.template, configDir);
+    if (templateContent !== null) {
+      prompt = renderPromptTemplate(templateContent, prompt);
     } else {
       const templateFilename = opts.template.endsWith(".md")
         ? opts.template
         : `${opts.template}.md`;
       console.error(
-        `Error: Template "${opts.template}" not found. Create it at ~/${APP.configDirName}/templates/${templateFilename} or run "ai-pipe --templates" to see available templates.`,
+        `Error: Template "${opts.template}" not found. Create it at ${join(configDir, "templates", templateFilename)} or run "ai-pipe --templates" to see available templates.`,
       );
       process.exit(1);
     }
@@ -748,13 +706,35 @@ async function runAction(
     process.exit(0);
   }
 
+  // --system takes precedence over --role. Both override configured prompts.
+  let explicitSystem = opts.system;
+  if (opts.role && opts.system === undefined) {
+    const roleContent = await loadRole(opts.role, configDir);
+    if (roleContent === null) {
+      const roleFilename = opts.role.endsWith(".md")
+        ? opts.role
+        : `${opts.role}.md`;
+      fail(
+        `Role "${opts.role}" not found. Create it at ${join(configDir, "roles", roleFilename)} or run "ai-pipe --roles" to see available roles.`,
+      );
+    }
+    explicitSystem = roleContent;
+  }
+  const requestOptionsFor = (model: string): RequestOptions =>
+    resolveRequestOptions(model, { ...opts, system: explicitSystem }, config);
+
   // Handle --diff: compare multiple models for the same prompt
   if (opts.diff) {
-    const models = opts.diff
-      .split(",")
-      .map((m) => m.trim())
-      .filter(Boolean)
-      .map((m) => resolveAlias(config, m));
+    let models: string[];
+    try {
+      models = opts.diff
+        .split(",")
+        .map((m) => m.trim())
+        .filter(Boolean)
+        .map((m) => resolveAlias(config, m));
+    } catch (err: unknown) {
+      fail(formatError(err));
+    }
 
     if (models.length < 2) {
       console.error(
@@ -768,24 +748,11 @@ async function runAction(
       process.exit(1);
     }
 
-    // Resolve system prompt from role or --system flag
-    let diffSystem = opts.system;
-    if (opts.role && opts.system === undefined) {
-      const roleContent = await loadRole(opts.role);
-      if (roleContent) {
-        diffSystem = roleContent;
-      }
-    }
-
     const diffOptions: DiffOptions = {
       models,
       customProviders: config.customProviders,
-      generationForModel: (id) =>
-        getGenerationSettings(config, id, opts.retries),
+      optionsForModel: requestOptionsFor,
       prompt,
-      system: diffSystem,
-      temperature: opts.temperature,
-      maxOutputTokens: opts.maxOutputTokens,
       showCost: opts.cost,
     };
 
@@ -810,50 +777,49 @@ async function runAction(
     }
 
     try {
-      const results = await runDiff(diffOptions);
-      if (opts.stats) {
-        for (const result of results) {
-          if (result.durationMs > 0) {
-            printResponseStats({
-              usage: result.usage,
-              elapsedMs: result.durationMs,
-              label: result.model,
-            });
+      await runInterruptible(async (abortSignal) => {
+        const results = await runDiff({ ...diffOptions, abortSignal });
+        // Interrupted requests come back as failed results.
+        abortSignal.throwIfAborted();
+        if (opts.stats) {
+          for (const result of results) {
+            if (result.durationMs > 0) {
+              printResponseStats({
+                usage: result.usage,
+                elapsedMs: result.durationMs,
+                label: result.model,
+              });
+            }
           }
         }
-      }
-      if (opts.json) {
-        process.stdout.write(`${formatDiffJson(results)}\n`);
-      } else {
-        process.stdout.write(`${formatDiffResults(results)}\n`);
-      }
+        const output = opts.json
+          ? formatDiffJson(results)
+          : formatDiffResults(results);
+        process.stdout.write(`${sanitizeForTerminal(output)}\n`);
+        if (results.every((result) => result.error !== undefined)) {
+          process.exitCode = 1;
+        }
+      });
     } catch (err: unknown) {
-      console.error(`Error: ${formatError(err)}`);
-      process.exit(1);
+      fail(formatError(err));
     }
     return;
   }
 
-  const { modelString, system, temperature, maxOutputTokens, markdown } =
-    resolveOptions(opts, config);
-
-  // Resolve system prompt from role, CLI --system, or config
-  // CLI --system takes precedence over role
-  let systemPrompt = system;
-  if (opts.role && opts.system === undefined) {
-    const roleContent = await loadRole(opts.role);
-    if (roleContent) {
-      systemPrompt = roleContent;
-    } else {
-      const roleFilename = opts.role.endsWith(".md")
-        ? opts.role
-        : `${opts.role}.md`;
-      console.error(
-        `Error: Role "${opts.role}" not found. Create it at ~/${APP.configDirName}/roles/${roleFilename} or run "ai-pipe --roles" to see available roles.`,
-      );
-      process.exit(1);
-    }
+  let resolved: ReturnType<typeof resolveOptions>;
+  try {
+    resolved = resolveOptions({ ...opts, system: explicitSystem }, config);
+    if (opts.budget !== undefined) assertPriced(resolved.modelString);
+  } catch (err: unknown) {
+    fail(formatError(err));
   }
+  const {
+    modelString,
+    system: systemPrompt,
+    temperature,
+    maxOutputTokens,
+    markdown,
+  } = resolved;
 
   // Validate chain config file exists before resolving model (which checks API keys)
   if (opts.chain) {
@@ -899,14 +865,7 @@ async function runAction(
     await startChat({
       model,
       modelString,
-      generationForModel: (id) => ({
-        ...getGenerationSettings(config, id, opts.retries),
-        ...resolveSamplingOptions(
-          opts,
-          config,
-          getProviderDefaults(config, parseModelString(id).provider),
-        ),
-      }),
+      optionsForModel: requestOptionsFor,
       modelSuggestions: async (currentModel, query) => {
         const provider = query.includes("/")
           ? parseModelString(query).provider
@@ -926,12 +885,12 @@ async function runAction(
       },
       resolveChatModel: (id) => {
         const selected = resolveAlias(config, id);
+        if (opts.budget !== undefined) assertPriced(selected);
         return {
           model: resolveModel(selected, config.customProviders),
           modelString: selected,
         };
       },
-      system: systemPrompt,
       markdown:
         opts.markdown ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
       showCost: opts.cost,
@@ -943,45 +902,35 @@ async function runAction(
 
   // If --chain is set, execute chain mode (non-streaming, sequential LLM calls)
   if (opts.chain) {
+    const chainPath = opts.chain;
     try {
-      const steps = await loadChainConfig(opts.chain);
-      const result = await executeChain({
-        steps,
-        initialInput: prompt,
-        defaultModel: model,
-        defaultModelString: modelString,
-        config,
-        maxRetries: opts.retries,
-        temperature,
-        maxOutputTokens,
-        verbose: opts.verbose,
-        showStats: opts.stats,
+      const steps = await loadChainConfig(chainPath);
+      await runInterruptible(async (abortSignal) => {
+        const result = await executeChain({
+          steps,
+          initialInput: prompt,
+          defaultModel: model,
+          defaultModelString: modelString,
+          config,
+          maxRetries: opts.retries,
+          temperature: opts.temperature,
+          maxOutputTokens: opts.maxOutputTokens,
+          verbose: opts.verbose,
+          showStats: opts.stats,
+          abortSignal,
+        });
+        const text = sanitizeForTerminal(result.text);
+        if (opts.format || opts.json) {
+          const output: JsonOutput = { ...result };
+          process.stdout.write(
+            `${sanitizeForTerminal(formatOutput(output, opts.format ?? "json"))}\n`,
+          );
+        } else {
+          process.stdout.write(markdown ? renderMarkdown(text) : `${text}\n`);
+        }
       });
-
-      if (opts.format) {
-        const outputData: JsonOutput = {
-          text: result,
-          model: modelString,
-          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-          finishReason: "stop",
-        };
-        const output = formatOutput(outputData, opts.format);
-        process.stdout.write(`${output}\n`);
-      } else if (opts.json) {
-        const output: JsonOutput = {
-          text: result,
-          model: modelString,
-          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-          finishReason: "stop",
-        };
-        process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
-      } else {
-        const output = markdown ? renderMarkdown(result) : `${result}\n`;
-        process.stdout.write(output);
-      }
     } catch (err: unknown) {
-      console.error(`Error: ${formatError(err)}`);
-      process.exit(1);
+      fail(formatError(err));
     }
     return;
   }
@@ -996,149 +945,176 @@ async function runAction(
     process.exit(1);
   }
 
-  let mcpManager: MCPManager | undefined;
-  let pluginManager: PluginManager | undefined;
   try {
-    const selectedNames = opts.agent ? new Set(allowedTools) : undefined;
-    let mcpTools: ToolSet = {};
-    if (opts.mcp) {
+    const finished = await runInterruptible(async (abortSignal) => {
+      let mcpManager: MCPManager | undefined;
+      let pluginManager: PluginManager | undefined;
       try {
-        const mcpConfig = await loadMCPConfig(opts.mcp);
-        mcpManager = new MCPManager();
-        const discoverySignal = selectedNames
-          ? AbortSignal.timeout(15_000)
-          : undefined;
-        await mcpManager.connect(mcpConfig, discoverySignal);
-        mcpTools = await mcpManager.getTools(selectedNames, discoverySignal);
-      } catch (err) {
-        throw new Error(`Could not load MCP config: ${formatError(err)}`);
-      }
-    }
-
-    let agent: ExecutePromptParams["agent"];
-    if (selectedNames) {
-      for (const name of selectedNames) {
-        if (!Object.hasOwn(mcpTools, name) || !mcpTools[name]?.execute) {
-          throw new Error(
-            `MCP tool "${name}" is unavailable or cannot execute.`,
-          );
+        const selectedNames = opts.agent ? new Set(allowedTools) : undefined;
+        let mcpTools: ToolSet = {};
+        if (opts.mcp) {
+          try {
+            const mcpConfig = await loadMCPConfig(opts.mcp);
+            mcpManager = new MCPManager({ verbose: opts.verbose });
+            const discoverySignal = AbortSignal.any([
+              abortSignal,
+              AbortSignal.timeout(15_000),
+            ]);
+            await mcpManager.connect(mcpConfig, discoverySignal);
+            mcpTools = await mcpManager.getTools(
+              selectedNames,
+              discoverySignal,
+            );
+          } catch (err) {
+            throw new Error(`Could not load MCP config: ${formatError(err)}`);
+          }
         }
-      }
-      agent = { tools: mcpTools, steps: opts.agentSteps ?? 5 };
-    }
 
-    const allTools = { ...staticTools, ...mcpTools };
-    const tools = Object.keys(allTools).length > 0 ? allTools : undefined;
+        let agent: ExecutePromptParams["agent"];
+        if (selectedNames) {
+          for (const name of selectedNames) {
+            if (!Object.hasOwn(mcpTools, name) || !mcpTools[name]?.execute) {
+              throw new Error(
+                `MCP tool "${name}" is unavailable or cannot execute.`,
+              );
+            }
+          }
+          agent = { tools: mcpTools, steps: opts.agentSteps ?? 5 };
+        }
 
-    const defaultPluginsPath = join(HOME_DIR, ".ai-pipe", "plugins.json");
-    const pluginsConfigPath = opts.plugins ?? defaultPluginsPath;
-    try {
-      // An explicitly supplied --plugins file must exist. Only the default
-      // config path is optional.
-      if (
-        opts.plugins !== undefined ||
-        (await Bun.file(pluginsConfigPath).exists())
-      ) {
-        pluginManager = new PluginManager();
-        await pluginManager.loadPlugins(pluginsConfigPath);
-      }
-    } catch (err) {
-      throw new Error(`Could not load plugins: ${formatError(err)}`);
-    }
-    if (pluginManager) {
-      prompt = await pluginManager.beforeRequest({
-        prompt,
-        model: modelString,
-        system: systemPrompt,
-      });
-    }
+        const allTools = { ...staticTools, ...mcpTools };
+        const tools = Object.keys(allTools).length > 0 ? allTools : undefined;
 
-    if (structuredOutput) {
-      prompt = `${prompt}\n\n${structuredOutput.instruction}`;
-    }
-    const sessionName = opts.session ? sanitizeSessionName(opts.session) : null;
-    const messages: ModelMessage[] = sessionName
-      ? await loadHistory(sessionName)
-      : [];
+        const defaultPluginsPath = join(HOME_DIR, ".ai-pipe", "plugins.json");
+        const pluginsConfigPath = opts.plugins ?? defaultPluginsPath;
+        try {
+          // An explicitly supplied --plugins file must exist. Only the default
+          // config path is optional.
+          if (
+            opts.plugins !== undefined ||
+            (await Bun.file(pluginsConfigPath).exists())
+          ) {
+            pluginManager = new PluginManager();
+            await pluginManager.loadPlugins(pluginsConfigPath);
+          }
+        } catch (err) {
+          throw new Error(`Could not load plugins: ${formatError(err)}`);
+        }
+        if (pluginManager) {
+          prompt = await pluginManager.beforeRequest({
+            prompt,
+            model: modelString,
+            system: systemPrompt,
+          });
+        }
 
-    if (sessionName) {
-      if (systemPrompt && messages.length === 0) {
-        messages.unshift({ role: "system", content: systemPrompt });
-      }
-      messages.push({ role: "user", content: prompt });
-    }
+        if (structuredOutput) {
+          prompt = `${prompt}\n\n${structuredOutput.instruction}`;
+        }
+        const sessionName = opts.session
+          ? sanitizeSessionName(opts.session)
+          : null;
+        const session: OpenSession | undefined = sessionName
+          ? await openSession(sessionName)
+          : undefined;
+        const messages = session?.messages ?? [];
 
-    const generation = getGenerationSettings(config, modelString, opts.retries);
-    // Build cache key for non-session mode when caching is enabled
-    const useCache =
-      !agent &&
-      !tools &&
-      !sessionName &&
-      !structuredOutput &&
-      opts.cache &&
-      !opts.raw &&
-      (opts.json || opts.format || !opts.stream);
-    const cacheKey = useCache
-      ? buildCacheKey({
-          model: modelString,
-          ...getModelCacheScope(modelString, config.customProviders),
-          system: systemPrompt,
-          prompt,
+        if (session) {
+          const hasSystem = messages[0]?.role === "system";
+          // A configured prompt only applies to new sessions. An explicit --system
+          // or --role replaces the one the session started with.
+          if (explicitSystem !== undefined && hasSystem) messages.shift();
+          const newSystem =
+            messages.length === 0 ? systemPrompt : explicitSystem;
+          if (newSystem)
+            messages.unshift({ role: "system", content: newSystem });
+          messages.push({ role: "user", content: prompt });
+        }
+
+        const generation = getGenerationSettings(
+          config,
+          modelString,
+          opts.retries,
+        );
+        // Build cache key for non-session mode when caching is enabled
+        const useCache =
+          !agent &&
+          !tools &&
+          !sessionName &&
+          !structuredOutput &&
+          opts.cache &&
+          !opts.raw &&
+          (opts.json || opts.format || !opts.stream);
+        const cacheKey = useCache
+          ? buildCacheKey({
+              model: modelString,
+              ...getModelCacheScope(modelString, config.customProviders),
+              system: systemPrompt,
+              prompt,
+              temperature,
+              maxOutputTokens,
+              generation,
+              images,
+            })
+          : null;
+
+        const activePluginManager = pluginManager;
+        await executePrompt({
+          model,
+          modelString,
+          messages: sessionName ? messages : undefined,
+          prompt: sessionName ? undefined : prompt,
+          system: sessionName ? undefined : systemPrompt,
+          images,
           temperature,
           maxOutputTokens,
+          stream: opts.stream,
+          json: opts.json,
+          raw: opts.raw,
+          format: opts.format,
+          structuredOutput,
+          markdown,
+          showCost: opts.cost,
+          showStats: opts.stats,
+          session:
+            session && sessionName
+              ? {
+                  name: sessionName,
+                  messages,
+                  saveHistory: (_name, turn) => session.save(turn),
+                }
+              : undefined,
+          abortSignal,
+          cacheKey,
+          tools: agent ? undefined : tools,
+          agent,
+          budget: opts.budget,
           generation,
-          images,
-        })
-      : null;
-
-    const activePluginManager = pluginManager;
-    await executePrompt({
-      model,
-      modelString,
-      messages: sessionName ? messages : undefined,
-      prompt: sessionName ? undefined : prompt,
-      system: sessionName ? undefined : systemPrompt,
-      images,
-      temperature,
-      maxOutputTokens,
-      stream: opts.stream,
-      json: opts.json,
-      raw: opts.raw,
-      format: opts.format,
-      structuredOutput,
-      markdown,
-      showCost: opts.cost,
-      showStats: opts.stats,
-      session: sessionName
-        ? { name: sessionName, messages, saveHistory }
-        : undefined,
-      cacheKey,
-      tools: agent ? undefined : tools,
-      agent,
-      budget: opts.budget,
-      generation,
-      afterResponseTransform: activePluginManager?.hasAfterResponseHook()
-        ? async (text: string, usage) =>
-            activePluginManager.afterResponse({
-              text,
-              model: modelString,
-              usage,
-            })
-        : undefined,
+          afterResponseTransform: activePluginManager?.hasAfterResponseHook()
+            ? async (text: string, usage) =>
+                activePluginManager.afterResponse({
+                  text,
+                  model: modelString,
+                  usage,
+                })
+            : undefined,
+        });
+      } finally {
+        // Clean up MCP server connections on exit
+        if (mcpManager) {
+          await mcpManager.close();
+        }
+        // Clean up plugins on exit
+        if (pluginManager) {
+          await pluginManager.cleanup();
+        }
+      }
     });
+    if (!finished) return;
   } catch (err: unknown) {
     console.error(`Error: ${formatError(err, modelString)}`);
     process.exitCode = 1;
     return;
-  } finally {
-    // Clean up MCP server connections on exit
-    if (mcpManager) {
-      await mcpManager.close();
-    }
-    // Clean up plugins on exit
-    if (pluginManager) {
-      await pluginManager.cleanup();
-    }
   }
 
   // Check for updates (bounded wait, printed to stderr)
@@ -1176,6 +1152,20 @@ export const mainCommand = defineCommand({
     // Collect positional args (prompt words) from citty's _ array
     const promptArgs = args._ || [];
 
+    const unknownFlags = findUnknownFlags(rawArgs, CLI_ARGS);
+    if (unknownFlags.length > 0) {
+      fail(
+        `Unknown option${unknownFlags.length === 1 ? "" : "s"}: ${unknownFlags.join(", ")}. Run "ai-pipe --help" for available options. To send text that starts with a dash, pipe it in.`,
+      );
+    }
+    if (args.envFile !== undefined) {
+      try {
+        await loadEnvFile(args.envFile);
+      } catch (err: unknown) {
+        fail(formatError(err));
+      }
+    }
+
     // Detect subcommands before normal flag processing
     const firstArg = promptArgs[0];
     if (firstArg === "init") {
@@ -1183,7 +1173,7 @@ export const mainCommand = defineCommand({
       return;
     }
     if (firstArg === "config") {
-      await handleConfigCommand(promptArgs.slice(1));
+      await handleConfigCommand(promptArgs.slice(1), args.config);
       return;
     }
     if (firstArg === "session") {
@@ -1192,6 +1182,19 @@ export const mainCommand = defineCommand({
         force: args.force,
         rawArgs,
       });
+      return;
+    }
+    // Only the exact command: "cache" is also a likely first word of a prompt.
+    if (
+      firstArg === "cache" &&
+      (promptArgs.length === 1 ||
+        (promptArgs.length === 2 && promptArgs[1] === "clear"))
+    ) {
+      if (promptArgs.length === 1) fail("Usage: ai-pipe cache clear");
+      const removed = await clearCache();
+      console.log(
+        `Removed ${removed} cached response${removed === 1 ? "" : "s"}.`,
+      );
       return;
     }
     if (firstArg === "models") {
@@ -1248,6 +1251,7 @@ export const mainCommand = defineCommand({
           ? Number.parseInt(args.maxOutputTokens, 10)
           : undefined,
       config: args.config,
+      envFile: args.envFile,
       session: args.session,
       providers: args.providers,
       roles: args.roles,
@@ -1306,6 +1310,11 @@ if (import.meta.main) {
   // treats --help globally and shows the main help instead of routing to
   // the subcommand handler.
   const argv = process.argv.slice(2);
+  // citty only recognizes --version, because it reserves -v for its own alias.
+  if (argv.length === 1 && argv[0] === "-V") {
+    console.log(pkg.version);
+    process.exit(0);
+  }
   if (
     argv[0] === "session" &&
     (argv.includes("--help") || argv.includes("-h"))

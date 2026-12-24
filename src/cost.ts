@@ -22,7 +22,8 @@ export type ProviderPricing = Record<string, ModelPricing>;
  * Provider pricing registry.
  *
  * Maps provider IDs to per-model pricing. Prices are in USD per 1M tokens
- * (as of Feb 2025). "default" entries are kept for reference only and are
+ * and are maintained by hand: they were last collected in Feb 2025 and may lag
+ * current vendor prices, so treat costs as estimates. "default" entries are kept for reference only and are
  * never used as a fallback by {@link getPricing}; unknown models resolve to
  * null so callers can tell that pricing is unavailable.
  */

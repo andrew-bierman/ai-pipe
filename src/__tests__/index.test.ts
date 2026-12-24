@@ -10,7 +10,6 @@ import {
   formatModelDiagnostics,
   HistoryMessageSchema,
   HistorySchema,
-  isValidSessionName,
   JsonOutputSchema,
   loadAsDataUrl,
   readFiles,
@@ -469,26 +468,6 @@ describe("JsonOutputSchema", () => {
 
 describe("session sanitization", () => {
   const _uid = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-
-  test("allows valid alphanumeric session names", () => {
-    expect(isValidSessionName("session123")).toBe(true);
-    expect(isValidSessionName("abc")).toBe(true);
-    expect(isValidSessionName("123")).toBe(true);
-  });
-
-  test("allows session names with hyphens and underscores", () => {
-    expect(isValidSessionName("my-session")).toBe(true);
-    expect(isValidSessionName("my_session")).toBe(true);
-    expect(isValidSessionName("test-session_123")).toBe(true);
-  });
-
-  test("rejects session names with special characters", () => {
-    expect(isValidSessionName("session/path")).toBe(false);
-    expect(isValidSessionName("session.name")).toBe(false);
-    expect(isValidSessionName("session name")).toBe(false);
-    expect(isValidSessionName("session@123")).toBe(false);
-    expect(isValidSessionName("")).toBe(false);
-  });
 
   test("sanitizeSessionName replaces invalid chars with underscore", () => {
     expect(sanitizeSessionName("my session")).toBe("my_session");
@@ -1048,27 +1027,6 @@ describe("session sanitization additional", () => {
 
   test("sanitizeSessionName handles tab and newline", () => {
     expect(sanitizeSessionName("test\tname\n")).toBe("test_name_");
-  });
-
-  test("isValidSessionName rejects path traversal", () => {
-    expect(isValidSessionName("../etc/passwd")).toBe(false);
-    expect(isValidSessionName("../../secret")).toBe(false);
-  });
-
-  test("isValidSessionName rejects null bytes", () => {
-    expect(isValidSessionName("test\0")).toBe(false);
-  });
-
-  test("isValidSessionName accepts single character", () => {
-    expect(isValidSessionName("a")).toBe(true);
-    expect(isValidSessionName("1")).toBe(true);
-    expect(isValidSessionName("-")).toBe(true);
-    expect(isValidSessionName("_")).toBe(true);
-  });
-
-  test("isValidSessionName rejects unicode characters", () => {
-    expect(isValidSessionName("session\u00e9")).toBe(false);
-    expect(isValidSessionName("session\u2603")).toBe(false);
   });
 });
 

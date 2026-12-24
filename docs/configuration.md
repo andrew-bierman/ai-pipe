@@ -65,6 +65,24 @@ Full config for a code assistant:
 }
 ```
 
+### Aliases and provider defaults
+
+`aliases` maps short names to models. An alias can point to another alias, and a cycle is an error. `providers.<id>` overrides `system`, `temperature`, `maxOutputTokens`, and `generation` for one provider. Its `model` is used when you pass only the provider name:
+
+```json
+{
+  "aliases": { "claude": "anthropic/claude-sonnet-4-5", "default": "claude" },
+  "providers": {
+    "anthropic": { "model": "claude-sonnet-4-5", "temperature": 0.3 }
+  }
+}
+```
+
+```bash
+ai-pipe -m default "hello"     # anthropic/claude-sonnet-4-5
+ai-pipe -m anthropic "hello"   # anthropic/claude-sonnet-4-5
+```
+
 ### Priority
 
 CLI flags always override config values. For example:
@@ -78,8 +96,9 @@ ai-pipe -m openai/gpt-4o "hello"
 Resolution order:
 
 1. CLI flags (highest priority)
-2. `config.json` values
-3. Built-in defaults (lowest priority)
+2. `providers.<id>` values in `config.json`
+3. Global `config.json` values
+4. Built-in defaults (lowest priority)
 
 ## apiKeys.json
 
@@ -100,8 +119,8 @@ Keys must be valid provider names. Unknown provider keys are skipped with a warn
 
 ```
 openai, anthropic, google, perplexity, xai, mistral, groq, deepseek,
-cohere, fireworks, openrouter, azure, togetherai, bedrock, vertex,
-ollama, huggingface, deepinfra
+cohere, fireworks, openrouter, azure, togetherai,
+ollama, lmstudio, local, huggingface, deepinfra, cerebras, gateway
 ```
 
 ### Priority
@@ -113,6 +132,8 @@ Environment variables always take precedence over `apiKeys.json`:
 # this env var wins:
 export OPENAI_API_KEY="key-from-env"
 ```
+
+Bedrock and Vertex can use several credential forms, so set their environment variables instead. See [Providers](providers.md#amazon-bedrock).
 
 ### Security Note
 
@@ -355,7 +376,15 @@ ai-pipe -c ./ai-config "explain the architecture"
 ai-pipe -c ./.ai-pipe -f src/app.ts "review this code"
 ```
 
-> **Note:** The `--config` flag only affects where `config.json` and `apiKeys.json` are loaded from. Roles are always loaded from `~/.ai-pipe/roles/` and session history is always stored in `~/.ai-pipe/history/`, regardless of the `--config` value.
+> **Note:** `--config` applies to `config.json`, `apiKeys.json`, `roles/`, `templates/`, and the `config` subcommands. Session history is always stored in `~/.ai-pipe/history/`.
+
+## Loading an env file
+
+ai-pipe does not read `.env` or `bunfig.toml` from the current directory, because an untrusted repository could use them to redirect your prompts and API keys. Name the file when you want one loaded:
+
+```bash
+ai-pipe --env-file .env "hello"
+```
 
 ## Full Setup Example
 

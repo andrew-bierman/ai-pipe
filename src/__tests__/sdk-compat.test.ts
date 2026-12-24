@@ -213,13 +213,9 @@ describe("AI SDK registry compatibility", () => {
     // We can't make a real API call, but we can verify the registry
     // doesn't throw when resolving a provider/model pair.
     // Note: some providers (vertex) require env vars at model creation time,
-    // so we skip providers that throw LoadSettingError. Some providers
-    // (luma, fal, replicate) validate model IDs eagerly and throw
-    // NoSuchModelError for unknown model IDs like "test-model".
-    const allowedErrors = new Set([
-      "AI_LoadSettingError",
-      "AI_NoSuchModelError",
-    ]);
+    // so we skip providers that throw LoadSettingError. Only Apple validates
+    // model IDs eagerly; anywhere else NoSuchModelError means the provider
+    // has no language models and does not belong in the registry.
     for (const provider of SUPPORTED_PROVIDERS) {
       try {
         const model = registry.languageModel(
@@ -228,7 +224,9 @@ describe("AI SDK registry compatibility", () => {
         expect(model.specificationVersion).toBe("v3");
       } catch (e: unknown) {
         // Allow known non-fatal errors, but fail on unexpected ones
-        expect(allowedErrors.has((e as Error).name)).toBe(true);
+        expect((e as Error).name).toBe(
+          provider === "apple" ? "AI_NoSuchModelError" : "AI_LoadSettingError",
+        );
       }
     }
   });

@@ -17,7 +17,7 @@ End-to-end guide for cutting, verifying, and recovering `ai-pipe` releases acros
 | --- | --- | --- |
 | npm | `https://registry.npmjs.org` | `ai-pipe` |
 | GitHub Packages | `https://npm.pkg.github.com` | `@andrew-bierman/ai-pipe` |
-| GitHub Release (`vX.Y.Z`) | GitHub Releases | 4 compiled binaries (below) |
+| GitHub Release (`vX.Y.Z`) | GitHub Releases | 4 compiled binaries (below) and `SHA256SUMS` |
 
 ### 4-Target Binary Matrix
 
@@ -35,9 +35,11 @@ End-to-end guide for cutting, verifying, and recovering `ai-pipe` releases acros
 Keep these verified workflow behaviors in mind when preparing or debugging a release:
 
 - **Binary outfile naming mismatch (`ci.yml` vs `release.yml` / `package.json`)**: `ci.yml` compiles binaries to `dist/ai-linux-x64`, `dist/ai-linux-arm64`, `dist/ai-darwin-arm64`, and `dist/ai-darwin-x64` (`dist/ai-*`), whereas `release.yml` and `package.json` compile to `dist/ai-pipe-*`.
-- **Lint coverage difference**: `ci.yml` runs `bun run lint:check`, `bun run typecheck`, and `bun test`, whereas `release.yml` (`test` job) runs only `bun run typecheck` and `bun test` (omitting `bun run lint:check`). Always run `bun run lint:check` locally and wait for CI to pass before merging.
+- **Shared checks**: `ci.yml` and `release.yml` both run `bun run lint:check`, `bun run typecheck`, and `bun test`, then run the compiled Linux x64 binary with `--version`.
+- **Working directory isolation**: Binaries are compiled with `--no-compile-autoload-dotenv` and `--no-compile-autoload-bunfig`. The npm package gets the same protection from the shebang in `src/index.ts`, which passes `--no-env-file --config=/dev/null` to Bun.
+- **Pinned actions**: Workflow actions are pinned to commit SHAs with the major version in a comment. Update both together.
 - **Registry authentication differences**:
-  - `publish-npm` uses **npm OIDC Trusted Publishing** (`permissions: id-token: write`, `actions/setup-node@v6` with `registry-url: https://registry.npmjs.org` and `package-manager-cache: false`) and runs `npm publish --access public`.
+  - `publish-npm` uses **npm OIDC Trusted Publishing** (`permissions: id-token: write`, `actions/setup-node@v6` with `registry-url: https://registry.npmjs.org` and `package-manager-cache: false`) and runs `npm publish --access public`, skipping a version that is already on npm.
   - `publish-github` uses `GITHUB_TOKEN` (`permissions: packages: write`, `NPM_CONFIG_TOKEN: ${{ secrets.GITHUB_TOKEN }}`), rewrites the package name in-place via `bun pm pkg set name="@andrew-bierman/ai-pipe"`, and runs `bun publish --tolerate-republish --registry https://npm.pkg.github.com`.
 - **CI `require-bump` gate**: On `pull_request` to `main`, `ci.yml` checks for diffs in any of:
   - `src/`
@@ -84,7 +86,7 @@ Run these checks locally from a clean `main` checkout before cutting a release:
    bun scripts/release-version.ts require-bump "$(git rev-parse origin/main)"
    ```
 3. **Open a Pull Request** targeting `main` and wait for all `CI` checks (`Test` and `Build`) to turn green.
-4. **Merge to `main`**. Merging triggers `.github/workflows/release.yml` on `push` to `main`, which detects the version bump and runs the full 6-job release pipeline automatically.
+4. **Merge to `main`**. Merging triggers `.github/workflows/release.yml` on `push` to `main`, which detects the version bump and runs the full 6-job release pipeline automatically. The GitHub Release is created only after both package registries succeed.
 
 ## 5. Post-Release Verification
 
@@ -104,11 +106,12 @@ After merging to `main`, verify every stage of the release:
 3. **Verify GitHub Packages**:
    Confirm `@andrew-bierman/ai-pipe` shows version `X.Y.Z` on `https://npm.pkg.github.com` / the repository Packages page.
 4. **Verify GitHub Release `vX.Y.Z` assets**:
-   Confirm tag `vX.Y.Z` exists and the release includes all 4 assets:
+   Confirm tag `vX.Y.Z` exists and the release includes all 5 assets:
    - `ai-pipe-linux-x64`
    - `ai-pipe-linux-arm64`
    - `ai-pipe-darwin-arm64`
    - `ai-pipe-darwin-x64`
+   - `SHA256SUMS` (check downloads with `sha256sum --check --ignore-missing SHA256SUMS`)
 5. **CLI smoke test**:
    ```sh
    bunx ai-pipe@X.Y.Z --version
@@ -128,6 +131,4 @@ If a release run fails partway through, inspect which job failed before retrying
 - **GitHub Packages idempotency (`--tolerate-republish`)**:
   `publish-github` passes `--tolerate-republish` to `bun publish`, so re-running `publish-github` for a version already published to GitHub Packages succeeds cleanly.
 - **npm immutability (`registry.npmjs.org`)**:
-  npm does not allow overwriting or re-publishing an already-published version.
-  - If `publish-npm` **failed before publishing** (e.g., transient registry error or OIDC hiccup), re-running failed jobs or dispatching `release.yml` on the same commit/tag is safe.
-  - If `publish-npm` **already succeeded** for `X.Y.Z` and a downstream step (such as `create-release`) failed, re-running `publish-npm` will fail because `X.Y.Z` is immutable on npm. Either re-run only the failed downstream job in GitHub Actions (if `publish-npm` is already green in that run), or cut a new patch version `X.Y.(Z+1)` via a PR if a fresh full workflow run is required.
+  npm does not allow an already-published version to be replaced. `publish-npm` checks the registry first and succeeds without publishing when `X.Y.Z` is already there, so it is safe to re-run the workflow for the same commit or tag after any job fails. To ship different contents, cut a new patch version.

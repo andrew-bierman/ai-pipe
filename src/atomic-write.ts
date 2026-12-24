@@ -1,12 +1,12 @@
-import { chmod, mkdir, rename, unlink } from "node:fs/promises";
+import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 let tempFileCounter = 0;
 
 export interface AtomicWriteOptions {
-  /** File permissions to apply before the atomic rename. */
+  /** File permissions, applied before the atomic rename. Defaults to 0o600. */
   mode?: number;
-  /** Directory permissions used when creating missing parent directories. */
+  /** Permissions for missing parent directories. Defaults to 0o700. */
   dirMode?: number;
 }
 
@@ -30,8 +30,9 @@ export async function writeFileAtomic(
   const tempPath = `${filePath}.tmp-${suffix}`;
 
   try {
-    await Bun.write(tempPath, data);
-    if (options?.mode !== undefined) {
+    // Owner-only from creation, so private data is never briefly readable.
+    await writeFile(tempPath, data, { mode: 0o600, flag: "wx" });
+    if (options?.mode !== undefined && options.mode !== 0o600) {
       await chmod(tempPath, options.mode);
     }
     await rename(tempPath, filePath);

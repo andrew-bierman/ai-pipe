@@ -12,7 +12,7 @@ Default to using Bun instead of Node.js.
 - Use `bun install` instead of `npm install` or `yarn install` or `pnpm install`
 - Use `bun run <script>` instead of `npm run <script>` or `yarn run <script>` or `pnpm run <script>`
 - Use `bunx <package> <command>` instead of `npx <package> <command>`
-- Bun automatically loads .env, so don't use dotenv.
+- Don't use dotenv. The published CLI deliberately disables Bun's `.env` and `bunfig.toml` autoloading, so keep the flags in the `src/index.ts` shebang and the compile commands.
 
 ## APIs
 

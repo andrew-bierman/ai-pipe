@@ -18,7 +18,7 @@ Prompt words are joined with spaces. If no prompt is given and no stdin is avail
 |------|-------|------|---------|-------------|
 | `[prompt...]` | | string | | Prompt text. Multiple words are joined with spaces. |
 | `--system <prompt>` | `-s` | string | | System prompt sent before the user prompt. |
-| `--role <name>` | `-r` | string | | Load a role file from `~/.ai-pipe/roles/<name>.md` and apply its content as the system prompt. Ignored if `--system` is also provided. |
+| `--role <name>` | `-r` | string | | Load a role file from `roles/<name>.md` in the config directory and apply its content as the system prompt. Ignored if `--system` is also provided. |
 | `--file <path>` | `-f` | string | | Include file contents in the prompt. Repeatable for multiple files. |
 | `--image <path>` | `-i` | string | | Include an image in the prompt for vision models. Repeatable. |
 
@@ -54,7 +54,8 @@ Prompt words are joined with spaces. If no prompt is given and no stdin is avail
 
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
-| `--config <path>` | `-c` | string | `~/.ai-pipe` | Path to a custom config directory. |
+| `--config <path>` | `-c` | string | `~/.ai-pipe` | Path to a custom config directory. Applies to settings, API keys, roles, templates, and the `config` subcommands. |
+| `--env-file <path>` | | string | | Load environment variables from a file. `.env` in the current directory is never loaded automatically. |
 
 ### Info & Utility
 
@@ -65,6 +66,12 @@ Prompt words are joined with spaces. If no prompt is given and no stdin is avail
 | `--completions <shell>` | | string | | Generate shell completions. Supported: `bash`, `zsh`, `fish`. |
 | `--version` | `-V` | boolean | | Print the version number and exit. |
 | `--help` | `-h` | boolean | | Print the help text and exit. |
+
+Run `ai-pipe cache clear` to delete cached responses.
+
+## Unsupported Combinations
+
+ai-pipe exits with status 1 and names the conflict instead of ignoring a flag that has no effect in the selected mode. This covers `--chat`, `--diff`, `--chain`, and `--agent`. For example, `--chat` cannot be combined with prompt words, `-f`, `-T`, `-C`, `--json`, or `--format`, and `--image` works only with single prompts. Unknown flags are errors too, so `--max-tokens 100` is rejected and never becomes part of the prompt.
 
 ## Flag Examples
 
@@ -170,7 +177,7 @@ When `--json` / `-j` is used, the response is a JSON object written to stdout:
 | Code | Meaning |
 |------|---------|
 | `0` | Success. Response was generated and written to stdout. |
-| `1` | Error. Validation failure, missing API key, file not found, API error, or invalid options. The error message is written to stderr. |
+| `1` | Error. Validation failure, missing API key, file not found, API error, incomplete response, or invalid options. `--diff` exits with 1 when every model fails. The error message is written to stderr. |
 
 ## stdin / stdout / stderr Behavior
 
@@ -179,8 +186,8 @@ When `--json` / `-j` is used, the response is a JSON object written to stdout:
 | Stream | Content |
 |--------|---------|
 | **stdin** | Optional piped input. Appended to the prompt after any argument text and file contents. Detected automatically via `isTTY` check. |
-| **stdout** | The model's response text. In streaming mode, tokens are written as they arrive. In `--json` mode, the full JSON object is written. |
-| **stderr** | Error messages (prefixed with `Error:`), cost information (`--cost` flag), and diagnostics. Never mixed with response output. |
+| **stdout** | The model's response text. In streaming mode, tokens are written as they arrive. In `--json` mode, the full JSON object is written. Terminal escape sequences from the model are removed when stdout is a terminal. |
+| **stderr** | Error messages (prefixed with `Error:`), cost information (`--cost` flag), warnings when a response was cut off (`length`) or filtered (`content-filter`), and diagnostics. Never mixed with response output. |
 
 ### Prompt Assembly Order
 
@@ -208,6 +215,8 @@ When `--session <name>` / `-C <name>` is used:
 - The current user message is appended to the history
 - The full message array is sent to the model
 - The assistant's response is appended and the history file is saved
+- If another process changed the file during the request, ai-pipe reports an error and leaves that file unchanged
+- Incomplete and empty responses are not saved
 - Session names are sanitized to allow only alphanumeric characters, hyphens, and underscores
 
 ## Priority / Override Order

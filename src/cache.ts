@@ -1,7 +1,9 @@
-import { mkdir } from "node:fs/promises";
+import { chmod, mkdir, readdir, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+
+import { writeFileAtomic } from "./atomic-write.ts";
 import type { GenerationSettings } from "./config.ts";
 import { APP } from "./constants.ts";
 
@@ -14,7 +16,8 @@ export function setCacheDir(dir: string | undefined): void {
 
 /** Resolve the active cache directory. */
 export function getCacheDir(): string {
-  return cacheDirOverride ?? join(homedir(), APP.configDirName, "cache");
+  const home = Bun.env.HOME || Bun.env.USERPROFILE || homedir();
+  return cacheDirOverride ?? join(home, APP.configDirName, "cache");
 }
 
 /** Cache TTL is currently fixed at 1 hour. */
@@ -121,44 +124,80 @@ export async function getCachedResponse(
   }
 }
 
+/** Best-effort removal of cached files. Returns how many were deleted. */
+async function removeCacheFiles(
+  shouldRemove: (path: string) => Promise<boolean>,
+): Promise<number> {
+  const cacheDir = getCacheDir();
+  let names: string[];
+  try {
+    names = await readdir(cacheDir);
+  } catch {
+    return 0; // No cache directory yet
+  }
+  let removed = 0;
+  for (const name of names) {
+    // Interrupted atomic writes leave "<key>.json.tmp-<suffix>" behind.
+    if (!/\.json(\.tmp-.*)?$/.test(name)) continue;
+    const path = join(cacheDir, name);
+    try {
+      if (!(await shouldRemove(path))) continue;
+      await unlink(path);
+      removed++;
+    } catch {
+      // Already gone, or not removable
+    }
+  }
+  return removed;
+}
+
 /**
- * Store a response in the cache under the given key.
+ * Remove cache files last written longer ago than the TTL.
+ *
+ * @returns The number of files removed.
+ */
+export async function pruneExpiredCache(
+  ttlMs: number = DEFAULT_TTL_MS,
+): Promise<number> {
+  const cutoff = Date.now() - ttlMs;
+  return removeCacheFiles(async (path) => (await stat(path)).mtimeMs <= cutoff);
+}
+
+/**
+ * Store a response in the cache under the given key, then drop expired entries.
+ *
+ * Cached responses are private: the directory is 0o700 and files are 0o600.
  */
 export async function setCachedResponse(
   key: string,
   response: Omit<CachedResponse, "timestamp">,
 ): Promise<void> {
   const cacheDir = getCacheDir();
-  await mkdir(cacheDir, { recursive: true });
+  await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+  try {
+    // Older versions created the directory with default permissions.
+    await chmod(cacheDir, 0o700);
+  } catch {
+    // Best effort — may fail on some platforms
+  }
 
   const entry: CachedResponse = {
     ...response,
     timestamp: Date.now(),
   };
 
-  const filePath = join(cacheDir, `${key}.json`);
-  await Bun.write(filePath, JSON.stringify(entry, null, 2));
+  await writeFileAtomic(
+    join(cacheDir, `${key}.json`),
+    JSON.stringify(entry, null, 2),
+  );
+  await pruneExpiredCache();
 }
 
 /**
  * Remove all cached response files from the cache directory.
+ *
+ * @returns The number of files removed.
  */
 export async function clearCache(): Promise<number> {
-  try {
-    const cacheDir = getCacheDir();
-    const glob = new Bun.Glob("*.json");
-    const files = await Array.fromAsync(glob.scan(cacheDir));
-
-    let removed = 0;
-    for (const file of files) {
-      const filePath = join(cacheDir, file);
-      const { unlink } = await import("node:fs/promises");
-      await unlink(filePath);
-      removed++;
-    }
-
-    return removed;
-  } catch {
-    return 0;
-  }
+  return removeCacheFiles(async () => true);
 }

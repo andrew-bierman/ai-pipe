@@ -2,7 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyTemplate, listTemplates, loadTemplate } from "../templates.ts";
+import {
+  applyTemplate,
+  listTemplates,
+  loadTemplate,
+  renderPromptTemplate,
+} from "../templates.ts";
 
 const tmpDir = tmpdir();
 const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -249,5 +254,29 @@ describe("applyTemplate", () => {
     const multiLine = "line 1\nline 2\nline 3";
     const result = applyTemplate(template, { input: multiLine });
     expect(result).toBe("Code:\nline 1\nline 2\nline 3\nEnd.");
+  });
+});
+
+describe("renderPromptTemplate", () => {
+  test("substitutes the placeholder", () => {
+    expect(renderPromptTemplate("Fix: {{input}}!", "a $& b")).toBe(
+      "Fix: a $& b!",
+    );
+  });
+
+  test("appends the input when the template has no placeholder", () => {
+    expect(renderPromptTemplate("Review this.\n", "code")).toBe(
+      "Review this.\n\ncode",
+    );
+  });
+
+  test("leaves the template alone when there is no input", () => {
+    expect(renderPromptTemplate("Tell a joke.\n", "")).toBe("Tell a joke.\n");
+  });
+
+  test("does not substitute inherited object properties", () => {
+    expect(renderPromptTemplate("{{constructor}} {{input}}", "x")).toBe(
+      "{{constructor}} x",
+    );
   });
 });

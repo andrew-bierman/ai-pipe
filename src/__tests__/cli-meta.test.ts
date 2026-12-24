@@ -43,6 +43,12 @@ describe("cli-meta", () => {
           "Manage conversation sessions (list, export, import, delete)",
         actions: ["list", "export", "import", "delete"],
       },
+      {
+        name: "cache",
+        usageName: "cache clear",
+        description: "Delete cached responses",
+        actions: ["clear"],
+      },
     ]);
   });
 

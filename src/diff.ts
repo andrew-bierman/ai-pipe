@@ -1,12 +1,18 @@
 import { generateText } from "ai";
-import type { GenerationSettings } from "./config.ts";
+import { assertComplete, finishWarning } from "./completion.ts";
 import type { UsageInfo } from "./cost.ts";
 import { calculateCost, formatCost, parseModelString } from "./cost.ts";
+import type { RequestOptions } from "./options.ts";
 import { type CustomProviders, resolveModel } from "./provider.ts";
 
 export interface DiffResult {
   model: string;
+  /** Response text. Empty when the request failed. */
   text: string;
+  /** Why the request failed. Unset for successful responses. */
+  error?: string;
+  /** Set when the response is usable but incomplete. */
+  warning?: string;
   usage?: UsageInfo;
   cost?: string;
   durationMs: number;
@@ -17,12 +23,11 @@ export interface DiffResult {
 export interface DiffOptions {
   models: string[];
   customProviders?: CustomProviders;
-  generationForModel?: (model: string) => GenerationSettings;
+  /** Settings for each model, including system prompt and sampling. */
+  optionsForModel?: (model: string) => RequestOptions;
   prompt: string;
-  system?: string;
-  temperature?: number;
-  maxOutputTokens?: number;
   showCost?: boolean;
+  abortSignal?: AbortSignal;
 }
 
 /**
@@ -36,13 +41,12 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult[]> {
       const start = performance.now();
 
       const result = await generateText({
-        ...options.generationForModel?.(modelString),
+        ...options.optionsForModel?.(modelString),
         model,
-        system: options.system,
         prompt: options.prompt,
-        temperature: options.temperature,
-        maxOutputTokens: options.maxOutputTokens,
+        abortSignal: options.abortSignal,
       });
+      assertComplete(result);
 
       const durationMs = performance.now() - start;
       const { provider, modelId } = parseModelString(modelString);
@@ -67,6 +71,7 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult[]> {
       return {
         model: modelString,
         text: result.text,
+        warning: finishWarning(result),
         usage: result.usage,
         cost,
         durationMs,
@@ -80,7 +85,8 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult[]> {
     if (r.status === "fulfilled") return r.value;
     return {
       model: options.models[i] ?? "unknown",
-      text: `Error: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`,
+      text: "",
+      error: r.reason instanceof Error ? r.reason.message : String(r.reason),
       durationMs: 0,
     };
   });
@@ -106,7 +112,11 @@ export function formatDiffResults(results: DiffResult[]): string {
       .filter(Boolean)
       .join("\n");
 
-    parts.push(`${separator}\n${header}\n${separator}\n\n${result.text}\n`);
+    const body =
+      result.error === undefined
+        ? [result.warning, result.text].filter(Boolean).join("\n\n")
+        : `Error: ${result.error}`;
+    parts.push(`${separator}\n${header}\n${separator}\n\n${body}\n`);
   }
 
   return parts.join("\n");
@@ -120,6 +130,8 @@ export function formatDiffJson(results: DiffResult[]): string {
     results.map((r) => ({
       model: r.model,
       text: r.text,
+      ...(r.error === undefined ? {} : { error: r.error }),
+      ...(r.warning ? { warning: r.warning } : {}),
       usage: r.usage,
       cost: r.cost,
       durationMs: Math.round(r.durationMs),

@@ -63,7 +63,7 @@ describe("exportSessionJson", () => {
     await Bun.write(path, "not valid json {");
     try {
       await expect(exportSessionJson(sessionName)).rejects.toThrow(
-        /Invalid session file.*JSON syntax error/,
+        /Invalid session history file.*JSON syntax error/,
       );
     } finally {
       await rm(path, { force: true });
@@ -79,7 +79,7 @@ describe("exportSessionJson", () => {
     );
     try {
       await expect(exportSessionJson(sessionName)).rejects.toThrow(
-        /Invalid session file/,
+        /Invalid session history file/,
       );
     } finally {
       await rm(path, { force: true });
@@ -102,7 +102,7 @@ describe("exportSessionMarkdown", () => {
     await Bun.write(path, "not valid json {");
     try {
       await expect(exportSessionMarkdown(sessionName)).rejects.toThrow(
-        /Invalid session file.*JSON syntax error/,
+        /Invalid session history file.*JSON syntax error/,
       );
     } finally {
       await rm(path, { force: true });

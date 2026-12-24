@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   appleResponseRequest,
+  appleWarnings,
   createAppleModel,
   hasAppleFm,
 } from "../apple.ts";
@@ -50,9 +51,20 @@ test("rejects unsupported requests before running fm", () => {
   expect(() =>
     appleResponseRequest({ prompt: [], responseFormat: { type: "json" } }),
   ).toThrow("does not support JSON schemas");
-  expect(() =>
-    appleResponseRequest({ prompt: [], maxOutputTokens: 10 }),
-  ).toThrow("does not support max output tokens");
+});
+
+test("warns about settings fm ignores instead of failing the request", () => {
+  const prompt = [
+    { role: "user" as const, content: [{ type: "text" as const, text: "Hi" }] },
+  ];
+  expect(appleResponseRequest({ prompt, maxOutputTokens: 1000 })).toEqual(
+    appleResponseRequest({ prompt }),
+  );
+  expect(appleWarnings({ maxOutputTokens: 1000, temperature: 0.7 })).toEqual([
+    { type: "unsupported", feature: "nonzero temperature" },
+    { type: "unsupported", feature: "maxOutputTokens" },
+  ]);
+  expect(appleWarnings({ temperature: 0 })).toEqual([]);
 });
 
 test("Apple discovery and model resolution share the built-in binary requirement", async () => {

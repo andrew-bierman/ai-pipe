@@ -123,6 +123,10 @@ export const CLI_ARGS = {
     alias: "c",
     description: "Path to config directory",
   },
+  envFile: {
+    type: "string",
+    description: "Load environment variables from a file (never overrides)",
+  },
   session: {
     type: "string",
     alias: "C",
@@ -179,7 +183,8 @@ export const CLI_ARGS = {
   budget: {
     type: "string",
     alias: "B",
-    description: "Max dollar budget per request (e.g., 0.05)",
+    description:
+      "Dollar budget: stops agents and chats, warns after single requests",
   },
   chain: {
     type: "string",
@@ -248,5 +253,11 @@ export const CLI_SUBCOMMANDS = [
     usageName: "session",
     description: "Manage conversation sessions (list, export, import, delete)",
     actions: ["list", "export", "import", "delete"],
+  },
+  {
+    name: "cache",
+    usageName: "cache clear",
+    description: "Delete cached responses",
+    actions: ["clear"],
   },
 ] as const satisfies readonly CliSubcommand[];

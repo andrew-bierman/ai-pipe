@@ -1,6 +1,10 @@
+import type { ArgsDef } from "citty";
 import { z } from "zod";
+import { BUILTIN_CLI_FLAGS, CLI_ARGS } from "./cli-meta.ts";
 import {
   type Config,
+  type GenerationSettings,
+  getGenerationSettings,
   getProviderDefaults,
   loadConfig,
   resolveAlias,
@@ -8,47 +12,7 @@ import {
 import { APP } from "./constants.ts";
 import { parseModelString } from "./cost.ts";
 import { formatError } from "./execute.ts";
-import { type OutputFormat, OutputFormatSchema } from "./formats.ts";
-
-/** CLI option values as parsed by citty and validated by CLIOptionsSchema. */
-export interface CLIOptions {
-  model?: string;
-  system?: string;
-  role?: string;
-  file?: string[];
-  image?: string[];
-  json: boolean;
-  raw?: boolean;
-  schema?: string;
-  stream: boolean;
-  markdown?: boolean;
-  cost: boolean;
-  stats?: boolean;
-  chat: boolean;
-  temperature?: number;
-  maxOutputTokens?: number;
-  config?: string;
-  providers?: boolean;
-  completions?: string;
-  session?: string;
-  roles?: boolean;
-  template?: string;
-  templates?: boolean;
-  cache: boolean;
-  updateCheck?: boolean;
-  retries?: number;
-  format?: OutputFormat;
-  tools?: string;
-  mcp?: string;
-  agent?: boolean;
-  agentTools?: string;
-  agentSteps?: number;
-  budget?: number;
-  chain?: string;
-  verbose?: boolean;
-  plugins?: string;
-  diff?: string;
-}
+import { OutputFormatSchema } from "./formats.ts";
 
 /** Zod schema for validating and coercing CLI options from citty. */
 export const CLIOptionsSchema = z.object({
@@ -72,6 +36,7 @@ export const CLIOptionsSchema = z.object({
     .optional(),
   maxOutputTokens: z.number().int().positive().optional(),
   config: z.string().optional(),
+  envFile: z.string().optional(),
   providers: z.boolean().optional(),
   completions: z.string().optional(),
   session: z.string().optional(),
@@ -93,6 +58,9 @@ export const CLIOptionsSchema = z.object({
   plugins: z.string().optional(),
   diff: z.string().optional(),
 });
+
+/** CLI option values accepted by CLIOptionsSchema. */
+export type CLIOptions = z.input<typeof CLIOptionsSchema>;
 
 /**
  * Resolve effective options by merging CLI flags, provider config, global config, and defaults.
@@ -122,22 +90,55 @@ export function resolveOptions(
     config,
     opts.model ?? config.model ?? APP.defaultModel,
   );
-  const { provider } = parseModelString(modelString);
-
-  // Look up provider-specific overrides
-  const providerDefaults = getProviderDefaults(config, provider);
+  const { system, temperature, maxOutputTokens } = resolveRequestOptions(
+    modelString,
+    opts,
+    config,
+  );
 
   return {
     modelString,
-    system:
-      opts.system ?? providerDefaults.system ?? config.system ?? undefined,
-    ...resolveSamplingOptions(opts, config, providerDefaults),
+    system,
+    temperature,
+    maxOutputTokens,
     markdown: opts.markdown ?? false,
   };
 }
 
+/** Settings that depend on the model a request is sent to. */
+export interface RequestOptions extends GenerationSettings {
+  system?: string;
+  temperature?: number;
+  maxOutputTokens?: number;
+}
+
+/**
+ * Resolve every model-dependent setting for one request.
+ *
+ * Chat, chain and diff can each use several models, so they call this once per
+ * model instead of reusing the settings of the first one.
+ */
+export function resolveRequestOptions(
+  modelString: string,
+  opts: Pick<
+    CLIOptions,
+    "system" | "temperature" | "maxOutputTokens" | "retries"
+  >,
+  config: Config,
+): RequestOptions {
+  const defaults = getProviderDefaults(
+    config,
+    parseModelString(modelString).provider,
+  );
+  return {
+    ...getGenerationSettings(config, modelString, opts.retries),
+    system: opts.system ?? defaults.system ?? config.system,
+    ...resolveSamplingOptions(opts, config, defaults),
+  };
+}
+
 export function resolveSamplingOptions(
-  opts: CLIOptions,
+  opts: Pick<CLIOptions, "temperature" | "maxOutputTokens">,
   config: Config,
   providerDefaults: ReturnType<typeof getProviderDefaults>,
 ) {
@@ -170,6 +171,13 @@ export async function loadCliConfig(configDir?: string): Promise<Config> {
   }
 }
 
+/** Short flags that take a value, such as -m. */
+const SHORT_VALUES = new Set<string>(
+  Object.values(CLI_ARGS).flatMap((def) =>
+    def.type === "string" && "alias" in def ? [def.alias] : [],
+  ),
+);
+
 /**
  * Collect all values for a repeatable CLI flag from raw argv.
  *
@@ -187,18 +195,182 @@ export function parseRepeatableFlag(
   longFlag: string,
 ): string[] | undefined {
   const values: string[] = [];
+  const short = shortFlag.slice(1);
   for (let i = 0; i < rawArgs.length; i++) {
-    const arg = rawArgs[i] as string | undefined;
-    if (arg === undefined) continue;
-    if (arg === shortFlag || arg === longFlag) {
-      const next = rawArgs[i + 1];
-      if (next !== undefined && !next.startsWith("-")) {
-        values.push(next);
-        i++; // skip the value
-      }
-    } else if (arg.startsWith(`${longFlag}=`)) {
+    const arg = rawArgs[i] ?? "";
+    if (arg === "--") break;
+    if (arg.startsWith(`${longFlag}=`)) {
       values.push(arg.slice(longFlag.length + 1));
+      continue;
+    }
+
+    let matches = arg === longFlag;
+    if (/^-[^-]/.test(arg)) {
+      // Flags can be grouped, and the first one that takes a value uses the
+      // rest of the argument: -vfa.txt is -v -f a.txt.
+      const index = [...arg].findIndex(
+        (char, j) => j > 0 && SHORT_VALUES.has(char),
+      );
+      matches = index > 0 && arg[index] === short;
+      const attached = arg.slice(index + 1);
+      if (matches && attached) {
+        values.push(attached.replace(/^=/, ""));
+        continue;
+      }
+    }
+    const next = rawArgs[i + 1];
+    if (matches && next !== undefined && !next.startsWith("-")) {
+      values.push(next);
+      i++; // skip the value
     }
   }
   return values.length > 0 ? values : undefined;
+}
+
+const toKebabCase = (name: string) =>
+  name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+
+/**
+ * Find flags in raw argv that the CLI does not define.
+ *
+ * citty accepts unknown flags and turns their values into prompt words, so
+ * `--max-tokens 100 "hi"` would send "100 hi" to the model.
+ */
+export function findUnknownFlags(
+  rawArgs: readonly string[],
+  argsDef: ArgsDef,
+): string[] {
+  const long = new Map<string, boolean>();
+  const short = new Map<string, boolean>();
+  for (const [name, def] of Object.entries(argsDef)) {
+    const takesValue = def.type === "string" || def.type === "enum";
+    long.set(name, takesValue);
+    long.set(toKebabCase(name), takesValue);
+    const aliases = "alias" in def ? def.alias : undefined;
+    for (const alias of [aliases ?? []].flat()) short.set(alias, takesValue);
+  }
+  for (const flag of BUILTIN_CLI_FLAGS) {
+    long.set(flag.name, false);
+    short.set(flag.alias, false);
+  }
+
+  const unknown: string[] = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i] ?? "";
+    if (arg === "--") break;
+    if (arg === "-" || !arg.startsWith("-")) continue;
+
+    if (arg.startsWith("--")) {
+      const flag = arg.split("=", 1)[0] ?? arg;
+      const name = flag.slice(2);
+      const negated = name.startsWith("no-") ? name.slice(3) : undefined;
+      // citty has no negated form for flags that take a value.
+      if (negated !== undefined && long.get(negated) === false) continue;
+      const takesValue = long.get(name);
+      if (takesValue === undefined) unknown.push(flag);
+      else if (takesValue && !arg.includes("=")) i++;
+      continue;
+    }
+
+    for (let j = 1; j < arg.length; j++) {
+      const takesValue = short.get(arg.charAt(j));
+      if (takesValue === undefined) {
+        unknown.push(arg);
+        break;
+      }
+      if (takesValue) {
+        // The value is the rest of this argument, or else the next one.
+        if (j === arg.length - 1) i++;
+        break;
+      }
+    }
+  }
+  return unknown;
+}
+
+const FLAG_LABELS = {
+  file: "--file (-f)",
+  image: "--image (-i)",
+  template: "--template (-T)",
+  session: "--session (-C)",
+  system: "--system (-s)",
+  role: "--role (-r)",
+  tools: "--tools",
+  plugins: "--plugins (-P)",
+  json: "--json (-j)",
+  raw: "--raw",
+  format: "--format (-F)",
+  markdown: "--markdown",
+  cost: "--cost",
+  budget: "--budget (-B)",
+  chat: "--chat",
+  chain: "--chain",
+  diff: "--diff (-D)",
+} as const satisfies Partial<Record<keyof CLIOptions, string>>;
+
+type LabelledFlag = keyof typeof FLAG_LABELS;
+
+/** Flags that each mode would otherwise ignore. */
+const UNSUPPORTED_FLAGS = {
+  chat: [
+    "file",
+    "image",
+    "template",
+    "session",
+    "tools",
+    "plugins",
+    "json",
+    "raw",
+    "format",
+    "chain",
+    "diff",
+  ],
+  diff: [
+    "image",
+    "session",
+    "tools",
+    "plugins",
+    "raw",
+    "format",
+    "markdown",
+    "budget",
+    "chain",
+  ],
+  chain: [
+    "image",
+    "session",
+    "system",
+    "role",
+    "tools",
+    "plugins",
+    "raw",
+    "cost",
+    "budget",
+  ],
+} as const satisfies Record<string, readonly LabelledFlag[]>;
+
+/**
+ * Describe flags that the selected mode does not support.
+ *
+ * @returns An error message, or undefined when the combination is valid.
+ */
+export function findFlagConflict(
+  opts: CLIOptions,
+  hasPromptArgs = false,
+): string | undefined {
+  for (const mode of ["chat", "diff", "chain"] as const) {
+    if (!opts[mode]) continue;
+    const conflicts: string[] = UNSUPPORTED_FLAGS[mode]
+      .filter((flag) => {
+        const value = opts[flag];
+        // Empty strings still count: the flag was given.
+        return value !== undefined && value !== false;
+      })
+      .map((flag) => FLAG_LABELS[flag]);
+    if (mode === "chat" && hasPromptArgs) conflicts.push("prompt arguments");
+    if (conflicts.length > 0) {
+      return `--${mode} does not support ${conflicts.join(", ")}.`;
+    }
+  }
+  return undefined;
 }
