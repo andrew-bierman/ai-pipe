@@ -1,3 +1,5 @@
+import { dirname, isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { z } from "zod";
 
 /**
@@ -7,6 +9,7 @@ export interface BeforeRequestContext {
   prompt: string;
   model: string;
   system?: string;
+  options?: Record<string, unknown>;
 }
 
 /**
@@ -16,6 +19,7 @@ export interface AfterResponseContext {
   text: string;
   model: string;
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+  options?: Record<string, unknown>;
 }
 
 /**
@@ -58,8 +62,13 @@ export type PluginConfig = z.infer<typeof PluginConfigSchema>;
  * Each plugin can hook into the request/response lifecycle to transform
  * prompts and outputs.
  */
+interface LoadedPlugin {
+  plugin: Plugin;
+  options?: Record<string, unknown>;
+}
+
 export class PluginManager {
-  private plugins: Plugin[] = [];
+  private plugins: LoadedPlugin[] = [];
 
   /**
    * Load plugins from a JSON config file.
@@ -74,16 +83,22 @@ export class PluginManager {
    * @throws If a plugin module does not export a `name` property.
    */
   async loadPlugins(configPath: string): Promise<void> {
-    const file = Bun.file(configPath);
+    const resolvedConfigPath = resolve(configPath);
+    const file = Bun.file(resolvedConfigPath);
     if (!(await file.exists())) {
       throw new Error(`Plugin config not found: ${configPath}`);
     }
     const raw = await file.json();
     const configs = PluginConfigSchema.parse(raw);
+    const configDir = dirname(resolvedConfigPath);
 
     for (const config of configs) {
       if (!config.enabled) continue;
-      const plugin = await import(config.path);
+      // Resolve plugin paths relative to the config file, not the process cwd.
+      const pluginPath = isAbsolute(config.path)
+        ? config.path
+        : resolve(configDir, config.path);
+      const plugin = await import(pathToFileURL(pluginPath).href);
       const p: Plugin = plugin.default || plugin;
       if (!p.name) {
         throw new Error(
@@ -91,7 +106,7 @@ export class PluginManager {
         );
       }
       if (p.init) await p.init();
-      this.plugins.push(p);
+      this.plugins.push({ plugin: p, options: config.options });
     }
   }
 
@@ -99,9 +114,10 @@ export class PluginManager {
    * Add a plugin instance directly (useful for testing).
    *
    * @param plugin - A plugin object conforming to the Plugin interface.
+   * @param options - Optional plugin-specific options passed to hooks.
    */
-  addPlugin(plugin: Plugin): void {
-    this.plugins.push(plugin);
+  addPlugin(plugin: Plugin, options?: Record<string, unknown>): void {
+    this.plugins.push({ plugin, options });
   }
 
   /**
@@ -115,9 +131,13 @@ export class PluginManager {
    */
   async beforeRequest(context: BeforeRequestContext): Promise<string> {
     let prompt = context.prompt;
-    for (const plugin of this.plugins) {
+    for (const { plugin, options } of this.plugins) {
       if (plugin.beforeRequest) {
-        prompt = await plugin.beforeRequest({ ...context, prompt });
+        prompt = await plugin.beforeRequest({
+          ...context,
+          prompt,
+          options: options ?? context.options,
+        });
       }
     }
     return prompt;
@@ -134,12 +154,28 @@ export class PluginManager {
    */
   async afterResponse(context: AfterResponseContext): Promise<string> {
     let text = context.text;
-    for (const plugin of this.plugins) {
+    for (const { plugin, options } of this.plugins) {
       if (plugin.afterResponse) {
-        text = await plugin.afterResponse({ ...context, text });
+        text = await plugin.afterResponse({
+          ...context,
+          text,
+          options: options ?? context.options,
+        });
       }
     }
     return text;
+  }
+
+  /**
+   * Whether any loaded plugin defines an afterResponse hook.
+   *
+   * Streaming output must be buffered when this returns true so the hook can
+   * transform the complete response before anything is written to stdout.
+   */
+  hasAfterResponseHook(): boolean {
+    return this.plugins.some(
+      ({ plugin }) => typeof plugin.afterResponse === "function",
+    );
   }
 
   /**
@@ -148,7 +184,7 @@ export class PluginManager {
    * Should be called when the CLI exits to allow plugins to release resources.
    */
   async cleanup(): Promise<void> {
-    for (const plugin of this.plugins) {
+    for (const { plugin } of this.plugins) {
       if (plugin.cleanup) await plugin.cleanup();
     }
   }
@@ -160,7 +196,8 @@ export class PluginManager {
    */
   getLoadedPlugins(): string[] {
     return this.plugins.map(
-      (p) => `${p.name}${p.version ? ` v${p.version}` : ""}`,
+      ({ plugin }) =>
+        `${plugin.name}${plugin.version ? ` v${plugin.version}` : ""}`,
     );
   }
 }

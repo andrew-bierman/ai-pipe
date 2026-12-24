@@ -245,7 +245,7 @@ export interface ExecutePromptParams {
   generation?: GenerationSettings;
   agent?: { tools: ToolSet; steps: number };
   /** Optional transform applied to response text before output (plugin afterResponse) */
-  afterResponseTransform?: (text: string) => Promise<string>;
+  afterResponseTransform?: (text: string, usage?: UsageInfo) => Promise<string>;
 }
 
 /**
@@ -286,9 +286,14 @@ export async function executePrompt(
   if (cacheKey) {
     const cached = await getCachedResponse(cacheKey);
     if (cached) {
+      // Cache entries hold the raw model response so plugin transforms can be
+      // re-applied on cache hits without double-transforming.
+      const cachedText = afterResponseTransform
+        ? await afterResponseTransform(cached.text, cached.usage)
+        : cached.text;
       if (format) {
         const outputData: JsonOutput = {
-          text: cached.text,
+          text: cachedText,
           model: cached.model,
           usage: cached.usage,
           finishReason: cached.finishReason,
@@ -297,16 +302,14 @@ export async function executePrompt(
         process.stdout.write(`${output}\n`);
       } else if (json) {
         const output: JsonOutput = {
-          text: cached.text,
+          text: cachedText,
           model: cached.model,
           usage: cached.usage,
           finishReason: cached.finishReason,
         };
         process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
       } else {
-        const text = markdown
-          ? renderMarkdown(cached.text)
-          : `${cached.text}\n`;
+        const text = markdown ? renderMarkdown(cachedText) : `${cachedText}\n`;
         process.stdout.write(text);
       }
       if (showStats) console.error("Stats: cache hit");
@@ -370,7 +373,7 @@ export async function executePrompt(
 
     // Apply afterResponse plugin transform if provided
     const responseText = afterResponseTransform
-      ? await afterResponseTransform(result.text)
+      ? await afterResponseTransform(result.text, usage)
       : result.text;
     const structuredJson = structuredOutput?.serialize(responseText);
 
@@ -438,33 +441,39 @@ export async function executePrompt(
       },
     });
 
+    // Buffer streaming chunks when a plugin must transform the full response,
+    // otherwise raw model text would be written before afterResponse runs.
+    const shouldBuffer = afterResponseTransform !== undefined;
     let fullResponse = "";
     for await (const chunk of result.textStream) {
       if (showStats && chunk) firstTextMs ??= performance.now() - startedAt;
-      if (!markdown) process.stdout.write(chunk);
+      if (!shouldBuffer && !markdown) process.stdout.write(chunk);
       fullResponse += chunk;
     }
     const elapsedMs = performance.now() - startedAt;
     if (capturedApiError) throw capturedApiError;
 
     const sourcesText = formatSourcesText((await result.sources) ?? []);
-    process.stdout.write(
-      markdown
-        ? renderMarkdown(fullResponse + sourcesText)
-        : `${sourcesText}\n`,
-    );
+    const usage = await result.usage;
+    const responseText = afterResponseTransform
+      ? await afterResponseTransform(fullResponse, usage)
+      : fullResponse;
 
-    if (session) {
-      const text = afterResponseTransform
-        ? await afterResponseTransform(fullResponse)
-        : fullResponse;
-      session.messages.push({ role: "assistant", content: text });
-      await session.saveHistory(session.name, session.messages);
-    } else if (afterResponseTransform) {
-      await afterResponseTransform(fullResponse);
+    if (shouldBuffer || markdown) {
+      process.stdout.write(
+        markdown
+          ? renderMarkdown(responseText + sourcesText)
+          : `${responseText}${sourcesText}\n`,
+      );
+    } else {
+      process.stdout.write(`${sourcesText}\n`);
     }
 
-    const usage = await result.usage;
+    if (session) {
+      session.messages.push({ role: "assistant", content: responseText });
+      await session.saveHistory(session.name, session.messages);
+    }
+
     if (showStats) printResponseStats({ usage, elapsedMs, firstTextMs });
     displayCostIfEnabled({ usage, modelString, showCost });
     checkBudget({ usage, modelString, budget });

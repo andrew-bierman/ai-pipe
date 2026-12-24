@@ -1006,7 +1006,12 @@ async function runAction(
     const defaultPluginsPath = join(HOME_DIR, ".ai-pipe", "plugins.json");
     const pluginsConfigPath = opts.plugins ?? defaultPluginsPath;
     try {
-      if (await Bun.file(pluginsConfigPath).exists()) {
+      // An explicitly supplied --plugins file must exist. Only the default
+      // config path is optional.
+      if (
+        opts.plugins !== undefined ||
+        (await Bun.file(pluginsConfigPath).exists())
+      ) {
         pluginManager = new PluginManager();
         await pluginManager.loadPlugins(pluginsConfigPath);
       }
@@ -1085,9 +1090,13 @@ async function runAction(
       agent,
       budget: opts.budget,
       generation,
-      afterResponseTransform: activePluginManager
-        ? async (text: string) =>
-            activePluginManager.afterResponse({ text, model: modelString })
+      afterResponseTransform: activePluginManager?.hasAfterResponseHook()
+        ? async (text: string, usage) =>
+            activePluginManager.afterResponse({
+              text,
+              model: modelString,
+              usage,
+            })
         : undefined,
     });
   } catch (err: unknown) {
