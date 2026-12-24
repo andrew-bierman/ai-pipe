@@ -63,8 +63,10 @@ import {
 import { PluginManager } from "./plugins.ts";
 import {
   getModelCacheScope,
+  getProviderApiKeyEnvVars,
   getProviderConfigEnvVar,
   getProviderEndpoint,
+  PROVIDER_ENV_VAR_ALTERNATIVES,
   PROVIDER_ENV_VARS,
   PROVIDER_OPTIONAL_ENV_VARS,
   ProviderIdSchema,
@@ -474,13 +476,25 @@ export function formatModelDiagnostics({
       ? [`${apiKeyEnv}: ${getEnvStatus(apiKeyEnv)}`]
       : ["none required"];
   } else if (builtIn.success) {
-    const vars = [
-      ...PROVIDER_ENV_VARS[builtIn.data],
-      ...(PROVIDER_OPTIONAL_ENV_VARS[builtIn.data] ?? []),
-    ];
+    const alternatives = PROVIDER_ENV_VAR_ALTERNATIVES[builtIn.data];
+    const requiredGroups = PROVIDER_ENV_VARS[builtIn.data].map((v) =>
+      alternatives?.includes(v) ? alternatives : [v],
+    );
+    const optional = PROVIDER_OPTIONAL_ENV_VARS[builtIn.data] ?? [];
+    const getGroupStatus = (group: readonly string[]): string => {
+      if (group.some((v) => apiKeyEnvVars.has(v)))
+        return "set via apiKeys.json";
+      if (group.some((v) => env[v])) return "set via environment";
+      return "missing";
+    };
     credentials =
-      vars.length > 0
-        ? vars.map((v) => `${v}: ${getEnvStatus(v)}`)
+      requiredGroups.length > 0 || optional.length > 0
+        ? [
+            ...requiredGroups.map(
+              (group) => `${group.join(" or ")}: ${getGroupStatus(group)}`,
+            ),
+            ...optional.map((v) => `${v}: ${getEnvStatus(v)}`),
+          ]
         : ["none required"];
   } else {
     credentials = ["unknown provider"];
@@ -620,7 +634,11 @@ async function runAction(
       const providerId = ProviderIdSchema.safeParse(provider);
       if (!providerId.success) continue;
       const keyVar = getProviderConfigEnvVar(providerId.data);
-      if (keyVar && !process.env[keyVar]) {
+      const acceptedEnvVars = getProviderApiKeyEnvVars(providerId.data);
+      if (
+        keyVar &&
+        !acceptedEnvVars.some((envVar) => Boolean(process.env[envVar]))
+      ) {
         process.env[keyVar] = key;
         apiKeyEnvVars.add(keyVar);
       }

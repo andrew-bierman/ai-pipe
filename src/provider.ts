@@ -1,6 +1,6 @@
 import { bedrock } from "@ai-sdk/amazon-bedrock";
 import { anthropic } from "@ai-sdk/anthropic";
-import { azure } from "@ai-sdk/azure";
+import { createAzure } from "@ai-sdk/azure";
 import { cerebras } from "@ai-sdk/cerebras";
 import { cohere } from "@ai-sdk/cohere";
 import { deepinfra } from "@ai-sdk/deepinfra";
@@ -11,7 +11,7 @@ import { gateway } from "@ai-sdk/gateway";
 import { google } from "@ai-sdk/google";
 import { vertex } from "@ai-sdk/google-vertex";
 import { groq } from "@ai-sdk/groq";
-import { huggingface } from "@ai-sdk/huggingface";
+import { createHuggingFace } from "@ai-sdk/huggingface";
 import { luma } from "@ai-sdk/luma";
 import { mistral } from "@ai-sdk/mistral";
 import { openai } from "@ai-sdk/openai";
@@ -19,7 +19,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { perplexity } from "@ai-sdk/perplexity";
 import { LoadSettingError, type ProviderV3 } from "@ai-sdk/provider";
 import { replicate } from "@ai-sdk/replicate";
-import { togetherai } from "@ai-sdk/togetherai";
+import { createTogetherAI } from "@ai-sdk/togetherai";
 import { xai } from "@ai-sdk/xai";
 import { openrouter } from "@openrouter/ai-sdk-provider";
 import { createProviderRegistry } from "ai";
@@ -123,6 +123,44 @@ function createOllamaProvider(): ReturnType<typeof createOllama> {
   return createOllama({ baseURL: getModelEndpoint("ollama") });
 }
 
+const AZURE_API_KEY_ENV_VARS = ["AZURE_AI_API_KEY", "AZURE_API_KEY"] as const;
+const TOGETHERAI_API_KEY_ENV_VARS = [
+  "TOGETHERAI_API_KEY",
+  "TOGETHER_API_KEY",
+] as const;
+const HUGGINGFACE_API_KEY_ENV_VARS = [
+  "HF_TOKEN",
+  "HUGGINGFACE_API_KEY",
+] as const;
+
+function readEnvValue(names: readonly string[]): string | undefined {
+  for (const name of names) {
+    const value = process.env[name]?.trim();
+    if (value) return value;
+  }
+  return undefined;
+}
+
+function createAzureProvider(): ReturnType<typeof createAzure> {
+  return createAzure({
+    apiKey: readEnvValue(AZURE_API_KEY_ENV_VARS),
+    resourceName: process.env.AZURE_RESOURCE_NAME?.trim() || undefined,
+    baseURL: process.env.AZURE_BASE_URL?.trim() || undefined,
+  });
+}
+
+function createTogetherAIProvider(): ReturnType<typeof createTogetherAI> {
+  return createTogetherAI({
+    apiKey: readEnvValue(TOGETHERAI_API_KEY_ENV_VARS),
+  });
+}
+
+function createHuggingFaceProvider(): ReturnType<typeof createHuggingFace> {
+  return createHuggingFace({
+    apiKey: readEnvValue(HUGGINGFACE_API_KEY_ENV_VARS),
+  });
+}
+
 const providers = {
   openai,
   anthropic,
@@ -135,8 +173,8 @@ const providers = {
   cohere,
   fireworks,
   openrouter,
-  azure,
-  togetherai,
+  azure: lazyProvider(createAzureProvider),
+  togetherai: lazyProvider(createTogetherAIProvider),
   bedrock,
   vertex,
   ollama: {
@@ -147,7 +185,7 @@ const providers = {
   lmstudio: lazyProvider(() => createLocalProvider("lmstudio")),
   local: lazyProvider(() => createLocalProvider("local")),
   apple,
-  huggingface,
+  huggingface: lazyProvider(createHuggingFaceProvider),
   deepinfra,
   cerebras,
   gateway,
@@ -166,6 +204,19 @@ export const ProviderIdSchema = z.enum(SUPPORTED_PROVIDERS);
 
 /** Union type of all valid provider identifiers. */
 export type ProviderId = z.infer<typeof ProviderIdSchema>;
+
+/**
+ * Accepted API key environment variable names for providers whose SDK uses a
+ * different variable name than ai-pipe's documented one. The first entry is
+ * the canonical ai-pipe name; any may be set to authenticate.
+ */
+export const PROVIDER_ENV_VAR_ALTERNATIVES: Partial<
+  Record<ProviderId, readonly string[]>
+> = {
+  azure: AZURE_API_KEY_ENV_VARS,
+  togetherai: TOGETHERAI_API_KEY_ENV_VARS,
+  huggingface: HUGGINGFACE_API_KEY_ENV_VARS,
+};
 
 export const CustomProvidersSchema = z.record(
   z
@@ -243,7 +294,8 @@ export function getProviderEndpoint(
  *
  * Most providers require a single API key, but some (e.g., bedrock, vertex)
  * require multiple environment variables. All variables must be set for the
- * provider to be usable.
+ * provider to be usable, unless the provider defines accepted aliases in
+ * PROVIDER_ENV_VAR_ALTERNATIVES (any one alias satisfies that key).
  */
 export const PROVIDER_ENV_VARS: Record<ProviderId, readonly string[]> = {
   openai: ["OPENAI_API_KEY"],
@@ -277,10 +329,40 @@ export const PROVIDER_ENV_VARS: Record<ProviderId, readonly string[]> = {
 export const PROVIDER_OPTIONAL_ENV_VARS: Partial<
   Record<ProviderId, readonly string[]>
 > = {
+  azure: ["AZURE_RESOURCE_NAME", "AZURE_BASE_URL"],
   ollama: [LOCAL_ENDPOINTS.ollama.envVar],
   lmstudio: [LOCAL_ENDPOINTS.lmstudio.envVar, LOCAL_API_KEYS.lmstudio],
   local: [LOCAL_API_KEYS.local],
 };
+
+/**
+ * Return the accepted environment variable names for a provider's API key.
+ * For providers with aliases, any one of the returned names satisfies the
+ * credential requirement.
+ */
+export function getProviderApiKeyEnvVars(
+  provider: ProviderId,
+): readonly string[] {
+  const alternatives = PROVIDER_ENV_VAR_ALTERNATIVES[provider];
+  if (alternatives) return alternatives;
+  const keyVar = getProviderConfigEnvVar(provider);
+  return keyVar ? [keyVar] : [];
+}
+
+/**
+ * Return the required environment variables that are missing for a provider.
+ * Providers with aliased key names are satisfied when any accepted name is set.
+ */
+export function getMissingProviderEnvVars(
+  provider: ProviderId,
+  env: Record<string, string | undefined> = process.env,
+): readonly string[] {
+  const alternatives = PROVIDER_ENV_VAR_ALTERNATIVES[provider];
+  return PROVIDER_ENV_VARS[provider].filter((varName) => {
+    const accepted = alternatives?.includes(varName) ? alternatives : [varName];
+    return !accepted.some((name) => env[name]);
+  });
+}
 
 /** Environment variable populated by an entry in the CLI's apiKeys config. */
 export function getProviderConfigEnvVar(
@@ -405,8 +487,7 @@ export function resolveModel(
     throw new UnknownProviderError(provider, supported);
   }
 
-  const envVars = PROVIDER_ENV_VARS[result.data];
-  const missingVars = envVars.filter((v) => !process.env[v]);
+  const missingVars = getMissingProviderEnvVars(result.data);
 
   if (missingVars.length > 0) {
     const exportCmds = missingVars
@@ -444,9 +525,13 @@ export function printProviders(customProviders?: CustomProviders): void {
   );
   const envVarLabels = SUPPORTED_PROVIDERS.map((provider) => {
     const required = PROVIDER_ENV_VARS[provider];
+    const alternatives = PROVIDER_ENV_VAR_ALTERNATIVES[provider];
+    const requiredLabels = required.map((envVar) =>
+      alternatives?.includes(envVar) ? alternatives.join(" or ") : envVar,
+    );
     const optional = PROVIDER_OPTIONAL_ENV_VARS[provider] ?? [];
     return [
-      ...required,
+      ...requiredLabels,
       ...optional.map((envVar) => `${envVar} (optional)`),
     ].join(", ");
   });
@@ -465,7 +550,7 @@ export function printProviders(customProviders?: CustomProviders): void {
   for (const [index, provider] of SUPPORTED_PROVIDERS.entries()) {
     const envVars = PROVIDER_ENV_VARS[provider];
     const envVarStr = envVarLabels[index] ?? "";
-    const allSet = envVars.every((v) => !!process.env[v]);
+    const allSet = getMissingProviderEnvVars(provider).length === 0;
     const status =
       provider === "apple" && !hasAppleFm()
         ? "✗ requires macOS 27"
