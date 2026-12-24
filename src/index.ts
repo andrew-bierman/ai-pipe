@@ -1040,6 +1040,7 @@ async function runAction(
     // Build cache key for non-session mode when caching is enabled
     const useCache =
       !agent &&
+      !tools &&
       !sessionName &&
       !structuredOutput &&
       opts.cache &&

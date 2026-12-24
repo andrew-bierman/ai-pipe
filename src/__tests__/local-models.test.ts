@@ -1138,45 +1138,49 @@ test("--tools sends AI SDK v6 inputSchema parameters and surfaces toolCalls in -
       usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
     }),
   );
+  const env = { LM_STUDIO_BASE_URL: new URL("/v1/", server.url).href };
+  const args = [
+    "-m",
+    `lmstudio/${MODEL}`,
+    "--json",
+    "--tools",
+    toolsPath,
+    "What is the weather in Berlin?",
+  ];
   try {
-    const result = await runCli(
-      [
-        "-m",
-        `lmstudio/${MODEL}`,
-        "--json",
-        "--tools",
-        toolsPath,
-        "What is the weather in Berlin?",
-      ],
-      { LM_STUDIO_BASE_URL: new URL("/v1/", server.url).href },
-      { testHome },
-    );
-    expect(result.stderr).toBe("");
-    expect(result.exitCode).toBe(0);
-    expect(requests).toHaveLength(1);
-    expect(requests[0]?.body).toMatchObject({
-      tools: [
-        {
-          type: "function",
-          function: {
-            name: "getWeather",
-            description: "Get the weather for a location",
-            parameters,
+    // Tools disable caching, so both identical runs call the provider and keep
+    // toolCalls instead of loading a stale text-only cache entry.
+    for (let run = 0; run < 2; run++) {
+      const result = await runCli(args, env, { testHome });
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        model: `lmstudio/${MODEL}`,
+        finishReason: "tool-calls",
+        toolCalls: [
+          expect.objectContaining({
+            toolCallId: "call_1",
+            toolName: "getWeather",
+            input: { location: "Berlin" },
+          }),
+        ],
+      });
+    }
+    expect(requests).toHaveLength(2);
+    for (const request of requests) {
+      expect(request.body).toMatchObject({
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "getWeather",
+              description: "Get the weather for a location",
+              parameters,
+            },
           },
-        },
-      ],
-    });
-    expect(JSON.parse(result.stdout)).toMatchObject({
-      model: `lmstudio/${MODEL}`,
-      finishReason: "tool-calls",
-      toolCalls: [
-        expect.objectContaining({
-          toolCallId: "call_1",
-          toolName: "getWeather",
-          input: { location: "Berlin" },
-        }),
-      ],
-    });
+        ],
+      });
+    }
   } finally {
     await server.stop(true);
     await rm(testHome, { recursive: true, force: true });

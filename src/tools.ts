@@ -27,8 +27,7 @@ export const ToolsConfigSchema = z.object({
  * Convert tool configs into AI SDK v6 tools.
  *
  * AI SDK v6 expects `inputSchema` (wrapped with `jsonSchema()`) instead of the
- * legacy `parameters` field; tools without `inputSchema` are sent without a
- * parameter schema.
+ * legacy `parameters` field.
  */
 export function buildStaticTools(configs: ToolConfig[]): ToolSet {
   return Object.fromEntries(
