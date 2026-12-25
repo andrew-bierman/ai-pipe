@@ -1,4 +1,5 @@
-import { chmod, readdir, unlink } from "node:fs/promises";
+import { Database } from "bun:sqlite";
+import { chmod, mkdir, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { ModelMessage } from "ai";
 import { z } from "zod";
@@ -9,8 +10,9 @@ import { APP } from "./constants.ts";
 const HOME_DIR = Bun.env.HOME ?? Bun.env.USERPROFILE ?? "";
 const HISTORY_DIR = join(HOME_DIR, APP.configDirName, "history");
 
-/** Leaves room in a 255-byte filename for ".json" and the temp file suffix. */
 const MAX_SANITIZED_LENGTH = 200;
+/** The longest name that fits a 255-byte filename together with ".json". */
+const MAX_NAME_LENGTH = 250;
 const HASH_LENGTH = 12;
 
 /**
@@ -19,15 +21,16 @@ const HASH_LENGTH = 12;
  * Only alphanumeric characters, hyphens, and underscores are preserved.
  * All other characters are replaced with "_" to prevent directory traversal
  * and filesystem issues. A changed name also gets a hash of the original, so
- * that names such as "a.b" and "a/b" stay separate sessions. Sanitizing the
- * result again returns it unchanged.
+ * that names such as "a.b" and "a/b" stay separate sessions. A name too long
+ * for a filename is shortened the same way. Sanitizing the result again
+ * returns it unchanged.
  *
  * @param session - The raw session name to sanitize.
  * @returns A sanitized session name safe for use as a filename.
  */
 export function sanitizeSessionName(session: string): string {
   const replaced = session.replace(/[^A-Za-z0-9_-]/g, "_");
-  if (replaced === session) return session;
+  if (replaced === session && session.length <= MAX_NAME_LENGTH) return session;
   const hash = new Bun.CryptoHasher("sha256")
     .update(session)
     .digest("hex")
@@ -36,9 +39,14 @@ export function sanitizeSessionName(session: string): string {
   return `${base}-${hash}`;
 }
 
+const HistoryTextPartSchema = z.object({
+  type: z.literal("text"),
+  text: z.string(),
+});
+
 /** Zod schema for one multimodal content part in conversation history. */
 export const HistoryContentPartSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("text"), text: z.string() }),
+  HistoryTextPartSchema,
   z.object({
     type: z.literal("image"),
     image: z.string(),
@@ -46,11 +54,21 @@ export const HistoryContentPartSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
-/** Zod schema for a single conversation history message. */
-export const HistoryMessageSchema = z.object({
-  role: z.enum(["user", "assistant", "system"]),
-  content: z.union([z.string(), z.array(HistoryContentPartSchema)]),
-});
+/**
+ * Zod schema for a single conversation history message. Each role allows only
+ * the content that the AI SDK accepts for it.
+ */
+export const HistoryMessageSchema = z.discriminatedUnion("role", [
+  z.object({
+    role: z.literal("user"),
+    content: z.union([z.string(), z.array(HistoryContentPartSchema)]),
+  }),
+  z.object({
+    role: z.literal("assistant"),
+    content: z.union([z.string(), z.array(HistoryTextPartSchema)]),
+  }),
+  z.object({ role: z.literal("system"), content: z.string() }),
+]);
 
 /** A single message in the conversation history. */
 export type HistoryMessage = z.infer<typeof HistoryMessageSchema>;
@@ -126,6 +144,44 @@ async function writeSessionFile(path: string, content: string): Promise<void> {
   await chmod(HISTORY_DIR, 0o700).catch(() => {});
 }
 
+const LOCK_TIMEOUT_MS = 5_000;
+
+/**
+ * Run a check and the write that depends on it while no other process does the
+ * same. SQLite holds an operating system lock, so a crash cannot leave a stale
+ * one behind. The database itself stays empty.
+ */
+async function withHistoryLock<T>(action: () => Promise<T>): Promise<T> {
+  let lock: Database | undefined;
+  try {
+    await mkdir(HISTORY_DIR, { recursive: true, mode: 0o700 });
+    lock = new Database(join(HISTORY_DIR, ".lock"), { create: true });
+  } catch {
+    // The write itself reports a directory that is not writable.
+  }
+  try {
+    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    while (lock) {
+      try {
+        lock.run("BEGIN IMMEDIATE");
+        break;
+      } catch (err) {
+        // Some network file systems have no locks. Saving must still work there.
+        if ((err as { code?: string }).code !== "SQLITE_BUSY") break;
+        if (Date.now() >= deadline) {
+          throw new Error(
+            "Another process is blocking the session history. Nothing was saved.",
+          );
+        }
+        await Bun.sleep(5);
+      }
+    }
+    return await action();
+  } finally {
+    lock?.close();
+  }
+}
+
 /** A session loaded for one request. */
 export interface OpenSession {
   messages: ModelMessage[];
@@ -144,13 +200,15 @@ export async function openSession(session: string): Promise<OpenSession> {
   return {
     messages: expected === undefined ? [] : toModelMessages(path, expected),
     async save(messages) {
-      if ((await readSessionFile(path)) !== expected) {
-        throw new Error(
-          `Session "${session}" was changed by another process. This turn was not saved.`,
-        );
-      }
       const content = JSON.stringify(messages, null, 2);
-      await writeSessionFile(path, content);
+      await withHistoryLock(async () => {
+        if ((await readSessionFile(path)) !== expected) {
+          throw new Error(
+            `Session "${session}" was changed by another process. This turn was not saved.`,
+          );
+        }
+        await writeSessionFile(path, content);
+      });
       expected = content;
     },
   };
@@ -281,12 +339,14 @@ export async function importSession(
   }
 
   const path = getHistoryPath(sessionName);
-  if (!options.force && (await Bun.file(path).exists())) {
-    throw new Error(
-      `Session "${sessionName}" already exists. Use --force to overwrite.`,
-    );
-  }
-  await writeSessionFile(path, JSON.stringify(result.data, null, 2));
+  await withHistoryLock(async () => {
+    if (!options.force && (await Bun.file(path).exists())) {
+      throw new Error(
+        `Session "${sessionName}" already exists. Use --force to overwrite.`,
+      );
+    }
+    await writeSessionFile(path, JSON.stringify(result.data, null, 2));
+  });
 }
 
 /**

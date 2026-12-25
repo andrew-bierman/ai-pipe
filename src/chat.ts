@@ -1,7 +1,12 @@
 import { type LanguageModel, type ModelMessage, streamText } from "ai";
 import { assertComplete, finishWarning } from "./completion.ts";
 import type { UsageInfo } from "./cost.ts";
-import { calculateCost, formatCost, parseModelString } from "./cost.ts";
+import {
+  calculateCost,
+  formatCost,
+  isUsageMissing,
+  parseModelString,
+} from "./cost.ts";
 import { formatError } from "./execute.ts";
 import { renderMarkdown } from "./markdown.ts";
 import type { RequestOptions } from "./options.ts";
@@ -325,6 +330,12 @@ export async function startChat(options: ChatOptions): Promise<void> {
         view.notice(formatResponseStats({ usage, elapsedMs, firstTextMs }));
       if (!usage || (!options.showCost && options.budget === undefined))
         continue;
+      if (isUsageMissing(usage)) {
+        view.notice(
+          `Cost: unknown (the provider did not report token usage)${options.budget === undefined ? "" : ". The budget cannot be enforced for this turn."}`,
+        );
+        continue;
+      }
 
       const { provider, modelId } = parseModelString(modelString);
       const cost = calculateCost({ provider, modelId, usage });

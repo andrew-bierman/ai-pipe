@@ -77,11 +77,21 @@ export function sanitizeForTerminal(
   return stream.isTTY ? new TerminalSanitizer().write(text) : text;
 }
 
-/** Chunk-by-chunk version of {@link sanitizeForTerminal}. */
+/**
+ * Chunk-by-chunk version of {@link sanitizeForTerminal}.
+ *
+ * A character split across two chunks is held back until it is complete,
+ * because writing each half on its own would print two replacement characters.
+ */
 export function createTerminalFilter(
   stream: OutputStream = process.stdout,
 ): (chunk: string) => string {
-  if (!stream.isTTY) return (chunk) => chunk;
-  const sanitizer = new TerminalSanitizer();
-  return (chunk) => sanitizer.write(chunk);
+  const sanitizer = stream.isTTY ? new TerminalSanitizer() : undefined;
+  let held = "";
+  return (chunk) => {
+    let text = held + chunk;
+    held = /[\ud800-\udbff]$/.exec(text)?.[0] ?? "";
+    if (held) text = text.slice(0, -1);
+    return sanitizer ? sanitizer.write(text) : text;
+  };
 }

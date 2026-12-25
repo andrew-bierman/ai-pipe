@@ -30,9 +30,9 @@ describe("parseRepeatableFlag", () => {
     ]);
   });
 
-  test("skips flag when next token starts with hyphen or is missing", () => {
+  test("takes a value that starts with a hyphen, and skips a missing one", () => {
     const args = ["-f", "--json", "--file"];
-    expect(parseRepeatableFlag(args, "-f", "--file")).toBeUndefined();
+    expect(parseRepeatableFlag(args, "-f", "--file")).toEqual(["--json"]);
   });
 });
 

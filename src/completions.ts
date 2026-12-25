@@ -320,6 +320,8 @@ function bash(): string {
   if (fileFlags.length > 0) {
     caseBranches.push(
       `    ${fileFlags.join("|")})
+      local IFS=$'\\n'
+      compopt -o filenames 2>/dev/null
       COMPREPLY=( $(compgen -f -- "\${cur}") )
       return 0
       ;;`,
@@ -328,6 +330,8 @@ function bash(): string {
   if (dirFlags.length > 0) {
     caseBranches.push(
       `    ${dirFlags.join("|")})
+      local IFS=$'\\n'
+      compopt -o filenames 2>/dev/null
       COMPREPLY=( $(compgen -d -- "\${cur}") )
       return 0
       ;;`,

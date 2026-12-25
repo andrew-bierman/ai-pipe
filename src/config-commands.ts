@@ -443,6 +443,11 @@ export async function handleConfigCommand(
           );
           process.exit(1);
         }
+        if (args.length > 3) {
+          throw new Error(
+            `config set takes one value, but got ${args.length - 2}. Quote a value that contains spaces.`,
+          );
+        }
         await configSet(key, value, configDir);
         break;
       }

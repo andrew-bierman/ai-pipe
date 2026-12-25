@@ -604,7 +604,9 @@ export async function listRoles(configDir?: string): Promise<string[]> {
   try {
     // Only scan for .md role files
     const glob = new Bun.Glob("*.md");
-    const roleFiles = await Array.fromAsync(glob.scan(rolesPath));
+    const roleFiles = await Array.fromAsync(
+      glob.scan({ cwd: rolesPath, followSymlinks: true }),
+    );
     const roles: string[] = roleFiles.map((path) => basename(path, ".md"));
 
     return [...new Set(roles)].sort();

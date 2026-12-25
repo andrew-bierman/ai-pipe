@@ -21,6 +21,7 @@ import type { GenerationSettings } from "./config.ts";
 import {
   calculateCost,
   formatCost,
+  isUsageMissing,
   parseModelString,
   type UsageInfo,
 } from "./cost.ts";
@@ -293,9 +294,15 @@ function writeOutput(text: string): void {
   process.stdout.write(sanitizeForTerminal(text));
 }
 
-/** Render model output as Markdown without passing through its own escapes. */
-function writeMarkdown(text: string): void {
+/**
+ * Render model output as Markdown without passing through its own escapes.
+ * Sources are not Markdown: rendering would join their lines, or place them
+ * inside a code block that the model left open.
+ */
+function writeMarkdown(text: string, sourcesText = ""): void {
   process.stdout.write(renderMarkdown(sanitizeForTerminal(text)));
+  // The rendered text already ends with a newline.
+  if (sourcesText) writeOutput(`${sourcesText.replace(/^\n/, "")}\n`);
 }
 
 /** Print a complete response in the requested output mode. */
@@ -320,9 +327,9 @@ function printResponse(
     const output = buildJsonOutput(result, { modelString, text, raw });
     writeOutput(`${JSON.stringify(output, null, 2)}\n`);
   } else {
-    const fullText = text + formatSourcesText(result.sources ?? []);
-    if (markdown) writeMarkdown(fullText);
-    else writeOutput(`${fullText}\n`);
+    const sourcesText = formatSourcesText(result.sources ?? []);
+    if (markdown) writeMarkdown(text, sourcesText);
+    else writeOutput(`${text}${sourcesText}\n`);
   }
 }
 
@@ -392,6 +399,22 @@ function getTotalCost(
 ): number | undefined {
   const { provider, modelId } = parseModelString(modelString);
   return calculateCost({ provider, modelId, usage })?.totalCost;
+}
+
+/** Warn that a budget has no effect because token usage is incomplete. */
+function warnUnenforcedBudget(
+  usage: UsageInfo,
+  budget: number | undefined,
+): boolean {
+  if (
+    budget === undefined ||
+    (usage.inputTokens !== undefined && usage.outputTokens !== undefined)
+  )
+    return false;
+  console.error(
+    "Warning: The provider did not report token usage, so the budget cannot be enforced.",
+  );
+  return true;
 }
 
 /**
@@ -506,16 +529,8 @@ export async function executePrompt(
           tools: agent.tools,
           stopWhen: [stepCountIs(agent.steps), budgetReached],
           onStepFinish: ({ usage }) => {
-            if (budget === undefined || warnedNoUsage) return;
-            if (
-              usage.inputTokens !== undefined &&
-              usage.outputTokens !== undefined
-            )
-              return;
-            warnedNoUsage = true;
-            console.error(
-              "Warning: The provider did not report token usage, so the budget cannot be enforced.",
-            );
+            if (!warnedNoUsage)
+              warnedNoUsage = warnUnenforcedBudget(usage, budget);
           },
           timeout:
             typeof generation?.timeout === "number"
@@ -532,6 +547,7 @@ export async function executePrompt(
     const printUsage = () => {
       if (showStats) printResponseStats({ usage, elapsedMs });
       displayCostIfEnabled({ usage, modelString, showCost });
+      if (!agent) warnUnenforcedBudget(usage, budget);
       checkBudget({ usage, modelString, budget });
     };
     checkCompletion(result);
@@ -668,7 +684,7 @@ export async function executePrompt(
       : fullResponse;
 
     if (markdown) {
-      writeMarkdown(responseText + sourcesText);
+      writeMarkdown(responseText, sourcesText);
     } else if (shouldBuffer) {
       writeOutput(`${responseText}${sourcesText}\n`);
     } else {
@@ -687,6 +703,7 @@ export async function executePrompt(
 
     if (showStats) printResponseStats({ usage, elapsedMs, firstTextMs });
     displayCostIfEnabled({ usage, modelString, showCost });
+    warnUnenforcedBudget(usage, budget);
     checkBudget({ usage, modelString, budget });
   }
 }
@@ -823,6 +840,12 @@ export function displayCostIfEnabled({
   const costInfo = calculateCost({ provider, modelId, usage });
   if (!costInfo) {
     console.error(`\n💰 Cost: unknown pricing for ${modelString}`);
+    return;
+  }
+  if (isUsageMissing(usage)) {
+    console.error(
+      "\n💰 Cost: unknown (the provider did not report token usage)",
+    );
     return;
   }
   const formattedCost = formatCost(costInfo);

@@ -68,6 +68,17 @@ const HOOKS = ["init", "beforeRequest", "afterResponse", "cleanup"] as const;
 const errorMessage = (err: unknown) =>
   err instanceof Error ? err.message : String(err);
 
+/** The reason that a module did not load. Bun only counts syntax errors. */
+function importErrorMessage(err: unknown): string {
+  if (!(err instanceof AggregateError)) return errorMessage(err);
+  return err.errors
+    .map((error) => {
+      const line = error?.position?.line;
+      return `${line ? `line ${line}: ` : ""}${errorMessage(error)}`;
+    })
+    .join("; ");
+}
+
 function hookError(plugin: Plugin, hook: string, cause: unknown): Error {
   return new Error(
     `Plugin "${plugin.name}" failed in ${hook}: ${errorMessage(cause)}`,
@@ -155,7 +166,14 @@ export class PluginManager {
       const pluginPath = isAbsolute(config.path)
         ? config.path
         : resolve(configDir, config.path);
-      const plugin = await import(pathToFileURL(pluginPath).href);
+      const plugin = await import(pathToFileURL(pluginPath).href).catch(
+        (err: unknown) => {
+          throw new Error(
+            `Plugin at ${config.path} failed to load: ${importErrorMessage(err)}`,
+            { cause: err },
+          );
+        },
+      );
       const p: Plugin = plugin.default || plugin;
       if (!p.name) {
         throw new Error(

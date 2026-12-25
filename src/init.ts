@@ -6,6 +6,7 @@ import pkg from "../package.json";
 import { APPLE_MODEL_ID, hasAppleFm } from "./apple.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { APP } from "./constants.ts";
+import { parseNumber } from "./options.ts";
 import {
   formatCredentialSets,
   getProviderCredentialSets,
@@ -268,8 +269,8 @@ export async function runInit(): Promise<void> {
     placeholder: "0.7",
     initialValue: "0.7",
     validate(value) {
-      if (!value) return "Temperature is required";
-      const n = Number.parseFloat(value);
+      const n = parseNumber(value);
+      if (n === undefined) return "Temperature is required";
       if (
         Number.isNaN(n) ||
         n < APP.temperature.min ||
@@ -285,7 +286,7 @@ export async function runInit(): Promise<void> {
     process.exit(0);
   }
 
-  const temperature = Number.parseFloat(tempInput);
+  const temperature = parseNumber(tempInput);
 
   // Step 5: Write config files
   const s = p.spinner();

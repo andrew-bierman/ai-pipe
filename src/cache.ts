@@ -26,7 +26,8 @@ const DEFAULT_TTL_MS = 60 * 60 * 1000; // 1 hour
 /** Schema for cached response data stored on disk */
 export const CachedResponseSchema = z.object({
   text: z.string(),
-  usage: z.object({
+  // Loose, so that a cache hit reports the same token details.
+  usage: z.looseObject({
     inputTokens: z.number().optional(),
     outputTokens: z.number().optional(),
     totalTokens: z.number().optional(),

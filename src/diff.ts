@@ -1,7 +1,12 @@
 import { generateText } from "ai";
 import { assertComplete, finishWarning } from "./completion.ts";
 import type { UsageInfo } from "./cost.ts";
-import { calculateCost, formatCost, parseModelString } from "./cost.ts";
+import {
+  calculateCost,
+  formatCost,
+  isUsageMissing,
+  parseModelString,
+} from "./cost.ts";
 import { formatError } from "./execute.ts";
 import type { RequestOptions } from "./options.ts";
 import { type CustomProviders, resolveModel } from "./provider.ts";
@@ -51,9 +56,10 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult[]> {
 
       const durationMs = performance.now() - start;
       const { provider, modelId } = parseModelString(modelString);
-      const costInfo = options.showCost
-        ? calculateCost({ provider, modelId, usage: result.usage })
-        : null;
+      const costInfo =
+        options.showCost && !isUsageMissing(result.usage)
+          ? calculateCost({ provider, modelId, usage: result.usage })
+          : null;
       const cost = costInfo ? formatCost(costInfo) : undefined;
 
       const sources =

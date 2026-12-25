@@ -65,9 +65,11 @@ import {
   type CLIOptions,
   CLIOptionsSchema,
   findFlagConflict,
+  findMissingValues,
   findRepeatedSlicingFlags,
   findUnknownFlags,
   loadCliConfig,
+  parseNumber,
   parseRepeatableFlag,
   type RequestOptions,
   resolveOptions,
@@ -279,9 +281,9 @@ Commands:
         console.error(`Error: File not found: ${filePath}`);
         process.exit(1);
       }
-      content = await file.text();
+      content = await readOrFail(file.text());
     } else if (!process.stdin.isTTY) {
-      content = await readStdin();
+      content = await readOrFail(readStdin());
     } else {
       console.error(
         "Error: Provide a file path or pipe content via stdin. Usage: ai-pipe session import <name> <file>",
@@ -323,8 +325,9 @@ Commands:
     return;
   }
 
-  // Unknown or missing subcommand — print usage
-  console.log(`Usage: ai-pipe session <command>
+  console.error(`Error: Unknown session command "${subcommand}".
+
+Usage: ai-pipe session <command>
 
 Commands:
   list                     List all saved sessions
@@ -332,6 +335,7 @@ Commands:
   import <name> [file]     Import a session from file or stdin
   import <name> [file] --force  Overwrite an existing session
   delete <name>            Delete a session`);
+  process.exit(1);
 }
 
 const HOME_DIR = Bun.env.HOME ?? Bun.env.USERPROFILE ?? "";
@@ -486,6 +490,15 @@ export function injectApiKeys(config: Config): Set<string> {
 function fail(message: string): never {
   console.error(`Error: ${message}`);
   process.exit(1);
+}
+
+/** Wait for input that may be unreadable, and exit with status 1 if it is. */
+async function readOrFail<T>(input: Promise<T>): Promise<T> {
+  try {
+    return await input;
+  } catch (err: unknown) {
+    return fail(formatError(err));
+  }
 }
 
 /** A budget is meaningless for a model whose price is not known. */
@@ -707,7 +720,7 @@ async function runAction(
   // In chat mode, skip stdin/prompt reading — input comes from the REPL
   const hasStdin = !opts.chat && !process.stdin.isTTY;
   const argPrompt = promptArgs.length > 0 ? promptArgs.join(" ") : null;
-  const stdinContent = hasStdin ? await readStdin() : null;
+  const stdinContent = hasStdin ? await readOrFail(readStdin()) : null;
 
   // Gemini reads PDFs, Office files, audio and video itself. Every other file
   // is added to the prompt as text.
@@ -767,7 +780,9 @@ async function runAction(
 
   // Apply template if --template is set
   if (opts.template) {
-    const templateContent = await loadTemplate(opts.template, configDir);
+    const templateContent = await readOrFail(
+      loadTemplate(opts.template, configDir),
+    );
     if (templateContent !== null) {
       prompt = renderPromptTemplate(templateContent, prompt);
     } else {
@@ -795,7 +810,7 @@ async function runAction(
   // --system takes precedence over --role. Both override configured prompts.
   let explicitSystem = opts.system;
   if (opts.role && opts.system === undefined) {
-    const roleContent = await loadRole(opts.role, configDir);
+    const roleContent = await readOrFail(loadRole(opts.role, configDir));
     if (roleContent === null) {
       const roleFilename = opts.role.endsWith(".md")
         ? opts.role
@@ -1268,6 +1283,13 @@ export const mainCommand = defineCommand({
         `${repeatedFlags.join(", ")} can only be given once and applies to every attached file of a matching type.`,
       );
     }
+    // `session export` reports a missing format itself, with its own choices.
+    const missingValues = findMissingValues(args).filter(
+      (flag) => flag !== "--format" || promptArgs[0] !== "session",
+    );
+    if (missingValues.length > 0) {
+      fail(`Missing value for ${missingValues.join(", ")}.`);
+    }
     if (args.envFile !== undefined) {
       try {
         await loadEnvFile(args.envFile);
@@ -1359,14 +1381,8 @@ export const mainCommand = defineCommand({
       cost: args.cost,
       stats: args.stats,
       chat: args.chat,
-      temperature:
-        args.temperature !== undefined
-          ? Number.parseFloat(args.temperature)
-          : undefined,
-      maxOutputTokens:
-        args.maxOutputTokens !== undefined
-          ? Number.parseInt(args.maxOutputTokens, 10)
-          : undefined,
+      temperature: parseNumber(args.temperature),
+      maxOutputTokens: parseNumber(args.maxOutputTokens),
       config: args.config,
       envFile: args.envFile,
       session: args.session,
@@ -1375,18 +1391,13 @@ export const mainCommand = defineCommand({
       template: args.template,
       templates: args.templates,
       completions: args.completions,
-      retries:
-        args.retries !== undefined
-          ? Number.parseInt(args.retries, 10)
-          : undefined,
+      retries: parseNumber(args.retries),
       tools: args.tools,
       mcp: args.mcp,
       agent: args.agent,
       agentTools: args.agentTools,
-      agentSteps:
-        args.agentSteps === undefined ? undefined : Number(args.agentSteps),
-      budget:
-        args.budget !== undefined ? Number.parseFloat(args.budget) : undefined,
+      agentSteps: parseNumber(args.agentSteps),
+      budget: parseNumber(args.budget),
       chain: args.chain,
       verbose: args.verbose,
       plugins: args.plugins,

@@ -110,7 +110,11 @@ async function runChat(input: string, args: string[] = []) {
 }
 
 /** A chat on a priced model where each turn costs $2.50. */
-function pricedChat(finish: string, budget: number) {
+function pricedChat(
+  finish: string,
+  budget: number,
+  inputTokens: number | null,
+) {
   return [
     process.execPath,
     "-e",
@@ -126,7 +130,10 @@ function pricedChat(finish: string, budget: number) {
           {
             type: "finish",
             finishReason: { unified: "${finish}", raw: "${finish}" },
-            usage: { inputTokens: { total: 1000000 }, outputTokens: { total: 0 } },
+            usage: {
+              inputTokens: { total: ${inputTokens ?? undefined} },
+              outputTokens: { total: ${inputTokens === null ? undefined : 0} },
+            },
           },
         ] }),
       }),
@@ -139,8 +146,18 @@ function pricedChat(finish: string, budget: number) {
   ];
 }
 
-async function runPriced(finish: string, budget: number, input: string) {
-  const child = Bun.spawn(pricedChat(finish, budget), {
+async function runPriced({
+  finish,
+  budget,
+  input,
+  inputTokens = 1_000_000,
+}: {
+  finish: string;
+  budget: number;
+  input: string;
+  inputTokens?: number | null;
+}) {
+  const child = Bun.spawn(pricedChat(finish, budget, inputTokens), {
     cwd: ROOT,
     env: env(),
     stdin: new Blob([input]),
@@ -302,7 +319,11 @@ test.skipIf(!existsSync("/dev/full"))(
 test(
   "failed turns count toward the cost and the budget",
   async () => {
-    const result = await runPriced("error", 3, "one\ntwo\nthree\n");
+    const result = await runPriced({
+      finish: "error",
+      budget: 3,
+      input: "one\ntwo\nthree\n",
+    });
     expect(result.stdout).toBe("reply\nreply\n");
     expect(result.stderr).toContain("session $2.5000");
     expect(result.stderr).toContain("session $5.0000");
@@ -312,15 +333,40 @@ test(
 );
 
 test(
+  "missing token usage is not reported as a free or in-budget turn",
+  async () => {
+    const result = await runPriced({
+      finish: "stop",
+      budget: 1,
+      input: "one\n",
+      inputTokens: null,
+    });
+    expect(result.stdout).toBe("reply\n");
+    expect(result.stderr).toContain("did not report token usage");
+    expect(result.stderr).toContain("budget cannot be enforced");
+    expect(result.stderr).not.toContain("$0.0000 (0 tokens)");
+  },
+  TIMEOUT,
+);
+
+test(
   "piped chat stops at the budget instead of reading a prompt as the answer",
   async () => {
-    const stopped = await runPriced("stop", 0.01, "one\ny\nthree\n");
+    const stopped = await runPriced({
+      finish: "stop",
+      budget: 0.01,
+      input: "one\ny\nthree\n",
+    });
     expect(stopped.stdout).toBe("reply\n");
     expect(stopped.stderr).toContain("passed the budget of $0.01");
     expect(stopped.stderr).not.toContain("[y/N]");
     expect(stopped.exitCode).toBe(1);
 
-    const finished = await runPriced("stop", 0.01, "one\n");
+    const finished = await runPriced({
+      finish: "stop",
+      budget: 0.01,
+      input: "one\n",
+    });
     expect(finished.stderr).not.toContain("Error:");
     expect(finished.exitCode).toBe(0);
   },
@@ -346,7 +392,7 @@ test(
         if (output.includes(text)) done();
         else waiting.push({ text, done });
       });
-    const child = Bun.spawn(pricedChat("stop", 0.01), {
+    const child = Bun.spawn(pricedChat("stop", 0.01, 1_000_000), {
       cwd: ROOT,
       env: env(),
       terminal,

@@ -186,6 +186,40 @@ const SHORT_VALUES = new Set<string>(
   ),
 );
 
+const toKebabCase = (name: string) =>
+  name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+
+/** Long flags that take a value, in both spellings that citty accepts. */
+const LONG_VALUES = new Set<string>(
+  Object.entries(CLI_ARGS).flatMap(([name, def]) =>
+    def.type === "string" ? [`--${name}`, `--${toKebabCase(name)}`] : [],
+  ),
+);
+
+/**
+ * Read the value of a numeric flag. Unlike parseFloat and parseInt, this gives
+ * NaN for "100k" and does not read "1e3" as 1.
+ */
+export function parseNumber(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  return value.trim() ? Number(value) : Number.NaN;
+}
+
+/**
+ * Find flags given with an empty value or, as in `ai-pipe hi --chain`, none.
+ *
+ * citty reads both as an empty string, which would otherwise look like the
+ * flag was not given. Only a system prompt can be blank on purpose.
+ */
+export function findMissingValues(args: Record<string, unknown>): string[] {
+  return Object.entries(CLI_ARGS)
+    .filter(
+      ([name, def]) =>
+        def.type === "string" && name !== "system" && args[name] === "",
+    )
+    .map(([name]) => `--${toKebabCase(name)}`);
+}
+
 /**
  * Collect all values for a repeatable CLI flag from raw argv.
  *
@@ -213,6 +247,7 @@ export function parseRepeatableFlag(
     }
 
     let matches = arg === longFlag;
+    let takesNext = LONG_VALUES.has(arg);
     if (/^-[^-]/.test(arg)) {
       // Flags can be grouped, and the first one that takes a value uses the
       // rest of the argument: -vfa.txt is -v -f a.txt.
@@ -225,18 +260,15 @@ export function parseRepeatableFlag(
         values.push(attached.replace(/^=/, ""));
         continue;
       }
+      takesNext = index > 0 && !attached;
     }
-    const next = rawArgs[i + 1];
-    if (matches && next !== undefined && !next.startsWith("-")) {
-      values.push(next);
-      i++; // skip the value
-    }
+    if (!takesNext) continue;
+    // Like citty, take the next argument even if it looks like a flag.
+    const next = rawArgs[++i];
+    if (matches && next !== undefined) values.push(next);
   }
   return values.length > 0 ? values : undefined;
 }
-
-const toKebabCase = (name: string) =>
-  name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
 
 /**
  * Find flags in raw argv that the CLI does not define.
@@ -273,7 +305,11 @@ export function findUnknownFlags(
       const name = flag.slice(2);
       const negated = name.startsWith("no-") ? name.slice(3) : undefined;
       // citty has no negated form for flags that take a value.
-      if (negated !== undefined && long.get(negated) === false) continue;
+      if (negated !== undefined && long.get(negated) === false) {
+        // citty ignores a negated flag that has a value.
+        if (arg.includes("=")) unknown.push(arg);
+        continue;
+      }
       const takesValue = long.get(name);
       if (takesValue === undefined) unknown.push(flag);
       else if (takesValue && !arg.includes("=")) i++;
