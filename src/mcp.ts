@@ -1,4 +1,6 @@
 import { ChildProcess } from "node:child_process";
+import { stat } from "node:fs/promises";
+import { resolve } from "node:path";
 import { createMCPClient, type MCPClient } from "@ai-sdk/mcp";
 import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
 import type { Tool } from "ai";
@@ -113,22 +115,61 @@ function warnUnknownKeys(where: string, value: object, known: object): void {
 }
 
 /**
+ * Find a setting that can't work, where the error from connecting would be
+ * misleading or show a secret. The result must not contain args, env or headers.
+ */
+async function findProblem(server: ServerConfig): Promise<string | undefined> {
+  if (!isStdioConfig(server)) {
+    // Bun accepts URLs without a scheme, such as localhost:3000/mcp.
+    if (/^(?!https?:)[a-z][a-z\d+.-]*:\/\//i.test(server.url)) {
+      return '"url" must start with http:// or https://';
+    }
+    const names = Object.keys(server.headers ?? {});
+    return names.every((name) => /^[\w!#$%&'*+.^`|~-]+$/.test(name))
+      ? undefined
+      : '"headers" has an invalid name. Names cannot be empty or contain spaces or colons';
+  }
+  const { command, args = [], env = {}, cwd } = server;
+  if (!command.trim()) return '"command" is empty';
+  if ([...args, ...Object.entries(env).flat()].some((s) => s.includes("\0"))) {
+    return '"args" or "env" contains a null character';
+  }
+  // A missing cwd is otherwise reported as a missing command.
+  if (cwd && !(await stat(cwd).catch(() => undefined))?.isDirectory()) {
+    return `"cwd" is not an accessible directory: ${resolve(cwd)}`;
+  }
+  return undefined;
+}
+
+/**
  * Load and validate an MCP config file from disk, or get a built-in preset.
  *
  * A file with `mcpServers` instead of `servers` is also accepted. An existing
- * file wins over a preset with the same name.
+ * file wins over a preset with the same name. Enabled servers with settings that
+ * can't work are left out with a warning.
  *
  * @param configPath - Absolute or relative path to the MCP config JSON file, or a name from MCP_PRESETS.
  * @returns The validated MCPConfig object. Presets are copied.
- * @throws If there is no such file or preset, or the file contains invalid JSON or fails validation.
+ * @throws If there is no such file or preset, or the file can't be read, contains invalid JSON or fails validation.
  */
 export async function loadMCPConfig(configPath: string): Promise<MCPConfig> {
-  const file = Bun.file(configPath);
-  if (!(await file.exists())) {
+  let text: string;
+  try {
+    text = await Bun.file(configPath).text();
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    const missing = code === "ENOENT" || code === "ENOTDIR";
     const preset = Object.hasOwn(MCP_PRESETS, configPath)
       ? MCP_PRESETS[configPath]
       : undefined;
-    if (preset) return structuredClone(preset);
+    if (preset && (missing || code === "EISDIR")) {
+      return structuredClone(preset);
+    }
+    if (!missing) {
+      throw new Error(
+        `Could not read MCP config ${configPath}: ${errorMessage(err)}`,
+      );
+    }
     const names = Object.keys(MCP_PRESETS).join(", ");
     throw new Error(
       `MCP config file not found: ${configPath} (available presets: ${names})`,
@@ -137,9 +178,14 @@ export async function loadMCPConfig(configPath: string): Promise<MCPConfig> {
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await file.text());
+    parsed = JSON.parse(text);
   } catch (err) {
-    throw new Error(`Invalid JSON in ${configPath}: ${errorMessage(err)}`);
+    // The message quotes text that is missing its quotes, which may be a secret.
+    const message = errorMessage(err).replace(
+      /(Unexpected identifier) .*/,
+      "$1",
+    );
+    throw new Error(`Invalid JSON in ${configPath}: ${message}`);
   }
 
   let serversKey = "servers";
@@ -156,12 +202,25 @@ export async function loadMCPConfig(configPath: string): Promise<MCPConfig> {
   const result = MCPConfigSchema.safeParse(parsed);
   if (result.success) {
     const raw = parsed as { servers: Record<string, object> };
-    warnUnknownKeys(`MCP config ${configPath}`, raw, MCPConfigSchema.shape);
+    if ("mcpServers" in raw) {
+      warn(
+        `Ignoring "mcpServers" in MCP config ${configPath} because "servers" is also set`,
+      );
+    }
+    warnUnknownKeys(`MCP config ${configPath}`, raw, {
+      ...MCPConfigSchema.shape,
+      mcpServers: true,
+    });
     for (const [name, server] of Object.entries(result.data.servers)) {
       const { shape } = isStdioConfig(server)
         ? StdioServerConfigSchema
         : URLServerConfigSchema;
       warnUnknownKeys(`MCP server "${name}"`, raw.servers[name] ?? {}, shape);
+      const problem = server.disabled ? undefined : await findProblem(server);
+      if (problem) {
+        warn(`Skipping MCP server "${name}": ${problem}`);
+        delete result.data.servers[name];
+      }
     }
     return result.data;
   }
@@ -191,6 +250,28 @@ function waitForExit(child: ChildProcess): Promise<void> {
     return Promise.resolve();
   }
   return new Promise((resolve) => child.once("exit", () => resolve()));
+}
+
+/**
+ * Close a server's output shortly after it exits. A helper process that the
+ * server left running can hold it open, which would hide the exit from the SDK
+ * and keep this process running.
+ */
+function closeOutputOnExit(child: ChildProcess): void {
+  child.once("exit", () => {
+    // Leave time to read a last reply.
+    setTimeout(() => child.stdout?.destroy(), 100).unref();
+  });
+}
+
+/** Bun's own redirect error shows the whole URL, which may contain a key. */
+function rejectRedirect(response: Response, url: string): void {
+  const location = response.headers.get("location");
+  if (response.status < 300 || response.status > 399 || !location) return;
+  const { origin, pathname } = new URL(location, url);
+  throw new Error(
+    `the server redirects to ${origin}${pathname}. If that is the right address, use it as the "url"`,
+  );
 }
 
 /**
@@ -412,6 +493,7 @@ export class MCPManager {
           initializationOptions,
         });
         child = getChildProcess(transport);
+        if (child) closeOutputOnExit(child);
         client = await connecting;
       } else {
         const type = config.type ?? "sse";
@@ -420,11 +502,14 @@ export class MCPManager {
           input: string | URL | Request,
           init?: RequestInit,
         ) => {
+          const noRedirect = init?.redirect === "error";
           const response = await fetch(input, {
             ...init,
+            redirect: noRedirect ? "manual" : init?.redirect,
             // The SDK sends the final DELETE without a signal.
             signal: init?.signal ?? controller.signal,
           });
+          if (noRedirect) rejectRedirect(response, config.url);
           if (type === "sse") {
             if (init?.method === "POST") return response;
             return withCleanEnd(response, () => {

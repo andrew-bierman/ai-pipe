@@ -2,6 +2,7 @@ import { generateText } from "ai";
 import { assertComplete, finishWarning } from "./completion.ts";
 import type { UsageInfo } from "./cost.ts";
 import { calculateCost, formatCost, parseModelString } from "./cost.ts";
+import { formatError } from "./execute.ts";
 import type { RequestOptions } from "./options.ts";
 import { type CustomProviders, resolveModel } from "./provider.ts";
 
@@ -86,7 +87,7 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult[]> {
     return {
       model: options.models[i] ?? "unknown",
       text: "",
-      error: r.reason instanceof Error ? r.reason.message : String(r.reason),
+      error: formatError(r.reason, options.models[i]),
       durationMs: 0,
     };
   });

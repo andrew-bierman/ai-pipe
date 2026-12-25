@@ -185,7 +185,7 @@ export async function runInit(): Promise<void> {
   for (const provider of selectedProviders) {
     if (isSimpleApiKeyProvider(provider)) {
       const envVar = PROVIDER_ENV_VARS[provider][0] as string;
-      const existing = process.env[envVar];
+      const existing = process.env[envVar]?.trim();
 
       if (existing) {
         const useExisting = await p.confirm({

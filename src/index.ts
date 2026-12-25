@@ -65,6 +65,7 @@ import {
   type CLIOptions,
   CLIOptionsSchema,
   findFlagConflict,
+  findRepeatedSlicingFlags,
   findUnknownFlags,
   loadCliConfig,
   parseRepeatableFlag,
@@ -408,7 +409,7 @@ export function formatModelDiagnostics({
 
   const getEnvStatus = (varName: string): string => {
     if (apiKeyEnvVars.has(varName)) return "set via apiKeys.json";
-    if (env[varName]) return "set via environment";
+    if (env[varName]?.trim()) return "set via environment";
     return "missing";
   };
 
@@ -421,7 +422,8 @@ export function formatModelDiagnostics({
   } else if (builtIn.success) {
     const alternatives = PROVIDER_ENV_VAR_ALTERNATIVES[builtIn.data];
     const sets = getProviderCredentialSets(builtIn.data);
-    const isSet = (v: string) => apiKeyEnvVars.has(v) || Boolean(env[v]);
+    const isSet = (v: string) =>
+      apiKeyEnvVars.has(v) || Boolean(env[v]?.trim());
     // Report a complete set if there is one, or else the documented default.
     const requiredSet = sets.find((set) => set.every(isSet)) ?? sets[0] ?? [];
     const requiredGroups = requiredSet.map((v) =>
@@ -431,7 +433,7 @@ export function formatModelDiagnostics({
     const getGroupStatus = (group: readonly string[]): string => {
       if (group.some((v) => apiKeyEnvVars.has(v)))
         return "set via apiKeys.json";
-      if (group.some((v) => env[v])) return "set via environment";
+      if (group.some((v) => env[v]?.trim())) return "set via environment";
       return "missing";
     };
     credentials =
@@ -461,7 +463,7 @@ export function formatModelDiagnostics({
 
 /**
  * Copy keys from apiKeys.json into process.env, where the SDKs read them.
- * Variables that are already set win.
+ * Variables that are already set win, unless they are blank.
  *
  * @returns The variables that were filled in.
  */
@@ -472,7 +474,7 @@ export function injectApiKeys(config: Config): Set<string> {
     if (!providerId.success) continue;
     const keyVar = getProviderConfigEnvVar(providerId.data);
     const accepted = getProviderApiKeyEnvVars(providerId.data);
-    if (keyVar && !accepted.some((envVar) => Boolean(process.env[envVar]))) {
+    if (keyVar && !accepted.some((envVar) => process.env[envVar]?.trim())) {
       process.env[keyVar] = key;
       injected.add(keyVar);
     }
@@ -1044,6 +1046,31 @@ async function runAction(
       let mcpManager: MCPManager | undefined;
       let pluginManager: PluginManager | undefined;
       try {
+        // Read the session and plugins first, so that a broken file is reported
+        // before any MCP server starts.
+        const sessionName = opts.session
+          ? sanitizeSessionName(opts.session)
+          : null;
+        const session: OpenSession | undefined = sessionName
+          ? await openSession(sessionName)
+          : undefined;
+
+        const defaultPluginsPath = join(HOME_DIR, ".ai-pipe", "plugins.json");
+        const pluginsConfigPath = opts.plugins ?? defaultPluginsPath;
+        try {
+          // An explicitly supplied --plugins file must exist. Only the default
+          // config path is optional.
+          if (
+            opts.plugins !== undefined ||
+            (await Bun.file(pluginsConfigPath).exists())
+          ) {
+            pluginManager = new PluginManager();
+            await pluginManager.loadPlugins(pluginsConfigPath);
+          }
+        } catch (err) {
+          throw new Error(`Could not load plugins: ${formatError(err)}`);
+        }
+
         const selectedNames = opts.agent ? new Set(allowedTools) : undefined;
         let mcpTools: ToolSet = {};
         if (opts.mcp) {
@@ -1073,21 +1100,6 @@ async function runAction(
         const allTools = { ...staticTools, ...mcpTools };
         const tools = Object.keys(allTools).length > 0 ? allTools : undefined;
 
-        const defaultPluginsPath = join(HOME_DIR, ".ai-pipe", "plugins.json");
-        const pluginsConfigPath = opts.plugins ?? defaultPluginsPath;
-        try {
-          // An explicitly supplied --plugins file must exist. Only the default
-          // config path is optional.
-          if (
-            opts.plugins !== undefined ||
-            (await Bun.file(pluginsConfigPath).exists())
-          ) {
-            pluginManager = new PluginManager();
-            await pluginManager.loadPlugins(pluginsConfigPath);
-          }
-        } catch (err) {
-          throw new Error(`Could not load plugins: ${formatError(err)}`);
-        }
         if (pluginManager) {
           prompt = await pluginManager.beforeRequest({
             prompt,
@@ -1099,12 +1111,6 @@ async function runAction(
         if (structuredOutput) {
           prompt = `${prompt}\n\n${structuredOutput.instruction}`;
         }
-        const sessionName = opts.session
-          ? sanitizeSessionName(opts.session)
-          : null;
-        const session: OpenSession | undefined = sessionName
-          ? await openSession(sessionName)
-          : undefined;
         const messages = session?.messages ?? [];
 
         if (session) {
@@ -1254,6 +1260,12 @@ export const mainCommand = defineCommand({
     if (unknownFlags.length > 0) {
       fail(
         `Unknown option${unknownFlags.length === 1 ? "" : "s"}: ${unknownFlags.join(", ")}. Run "ai-pipe --help" for available options. To send text that starts with a dash, pipe it in.`,
+      );
+    }
+    const repeatedFlags = findRepeatedSlicingFlags(rawArgs);
+    if (repeatedFlags.length > 0) {
+      fail(
+        `${repeatedFlags.join(", ")} can only be given once and applies to every attached file of a matching type.`,
       );
     }
     if (args.envFile !== undefined) {

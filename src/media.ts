@@ -403,7 +403,22 @@ export interface PartPatch {
   metadata: PartMetadata;
 }
 
-/** Match the slicing flags to the attached files and images. */
+/** The kind of a file given as an image, which may be a PDF or a video. */
+function getImageKind(url: string): MediaKind | "image" {
+  const mediaType = url.slice("data:".length).split(/[;,]/, 1)[0] ?? "";
+  for (const { kind, mediaType: known } of mediaTypeByExtension.values()) {
+    if (known === mediaType) return kind;
+  }
+  const [type] = mediaType.split("/");
+  return type === "video" || type === "audio" ? type : "image";
+}
+
+/**
+ * Match the slicing flags to the attached files and images.
+ *
+ * @throws If a flag would slice a file given as an image. Sessions save images,
+ * so later turns would send the whole file again, without its slicing.
+ */
 export function buildPartPatches(
   options: SlicingOptions,
   files: readonly MediaFile[],
@@ -416,10 +431,18 @@ export function buildPartPatches(
       data: url.slice(url.indexOf(",") + 1),
     })),
   ];
+  const imageKinds = new Set(images.map(({ url }) => getImageKind(url)));
   const metadata = buildPartMetadata(
     options,
-    new Set(parts.map(({ kind }) => kind)),
+    new Set([...parts.map(({ kind }) => kind), ...imageKinds]),
   );
+  for (const kind of imageKinds) {
+    if (kind !== "image" && metadata[kind]?.[`${kind}Metadata`]) {
+      throw new Error(
+        `Cannot slice ${KIND_LABELS[kind]} attached with --image. Attach it with --file instead.`,
+      );
+    }
+  }
   return parts.flatMap(({ kind, data }) => {
     const fields = metadata[kind];
     return fields ? [{ data, metadata: fields }] : [];

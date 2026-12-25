@@ -329,6 +329,24 @@ const SLICING_FLAG_NAMES = [
   "layers",
 ] as const satisfies readonly (keyof typeof SLICING_FLAGS)[];
 
+/**
+ * Find slicing flags given more than once in raw argv.
+ *
+ * citty keeps only the last value, so `-f a.pdf --page-range 1 -f b.pdf
+ * --page-range 3` would send page 3 of both files.
+ */
+export function findRepeatedSlicingFlags(rawArgs: readonly string[]): string[] {
+  const end = rawArgs.indexOf("--");
+  const given = (end === -1 ? rawArgs : rawArgs.slice(0, end)).map(
+    (arg) => arg.split("=", 1)[0],
+  );
+  return SLICING_FLAG_NAMES.filter(
+    (name) =>
+      given.filter((arg) => arg === `--${name}` || arg === SLICING_FLAGS[name])
+        .length > 1,
+  ).map((name) => SLICING_FLAGS[name]);
+}
+
 /** Flags that each mode would otherwise ignore. */
 const UNSUPPORTED_FLAGS = {
   chat: [

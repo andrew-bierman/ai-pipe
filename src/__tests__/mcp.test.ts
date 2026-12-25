@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -256,6 +256,77 @@ describe("loadMCPConfig", () => {
     }
   });
 
+  const web = { url: "http://x" };
+  const skipped = {
+    "blank command": [{ command: " " }, '"command" is empty'],
+    "file URL": [
+      { type: "http", url: "file:///etc/passwd" },
+      '"url" must start with http:// or https://',
+    ],
+    "WebSocket URL": [
+      { url: "wss://x/mcp" },
+      '"url" must start with http:// or https://',
+    ],
+    "whole header as a name": [
+      { ...web, headers: { "Authorization: Bearer sekret": "" } },
+      '"headers" has an invalid name. Names cannot be empty or contain spaces or colons',
+    ],
+    "empty header name": [
+      { ...web, headers: { "": "sekret" } },
+      '"headers" has an invalid name. Names cannot be empty or contain spaces or colons',
+    ],
+    "null character in env": [
+      { command: "x", env: { TOKEN: "sekret\0" } },
+      '"args" or "env" contains a null character',
+    ],
+    "null character in args": [
+      { command: "x", args: ["sekret\0"] },
+      '"args" or "env" contains a null character',
+    ],
+    "missing relative cwd": [
+      { command: "x", cwd: "no-such-dir" },
+      `"cwd" is not an accessible directory: ${join(process.cwd(), "no-such-dir")}`,
+    ],
+    "cwd that is a file": [
+      { command: "x", cwd: import.meta.path },
+      `"cwd" is not an accessible directory: ${import.meta.path}`,
+    ],
+  } satisfies Record<string, [object, string]>;
+
+  test.each(Object.entries(skipped))(
+    "skips only the server with a %s",
+    async (_name, [bad, problem]) => {
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const off = { ...bad, disabled: true };
+        expect(await load({ servers: { bad, off, web } })).toEqual({
+          servers: { off, web },
+        } as never);
+        expect(warn.mock.calls.flat()).toEqual([
+          `Warning: Skipping MCP server "bad": ${problem}`,
+        ]);
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  test("keeps unusual settings that work", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const servers = {
+      a: { url: "localhost:3000/mcp?next=ws://x" },
+      b: { url: "HTTPS://x/mcp", headers: { "x_!#$%&'*+.^`|~-1": "" } },
+      c: { command: "x", cwd: "", args: [""], env: { A: "" } },
+      d: { command: "x", cwd: "." },
+    };
+    try {
+      expect(await load({ servers })).toEqual({ servers } as never);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test("accepts streamable-http as an alias of http", async () => {
     const a = { type: "streamable-http", url: "http://x" };
     expect(await load({ servers: { a } })).toEqual({
@@ -297,6 +368,19 @@ describe("loadMCPConfig", () => {
         await Bun.write(join(dir, "gemini-docs"), JSON.stringify(config));
         process.chdir(dir);
         expect(await loadMCPConfig("gemini-docs")).toEqual(config);
+      } finally {
+        process.chdir(cwd);
+        rmSync(dir, { recursive: true });
+      }
+    });
+
+    test("a directory with the same name does not hide it", async () => {
+      const dir = mkdtempSync(join(tmpDir, "ai-mcp-"));
+      const cwd = process.cwd();
+      try {
+        mkdirSync(join(dir, "gemini-docs"));
+        process.chdir(dir);
+        expect(await loadMCPConfig("gemini-docs")).toEqual(geminiDocs);
       } finally {
         process.chdir(cwd);
         rmSync(dir, { recursive: true });

@@ -99,7 +99,7 @@ function createLocalProvider(provider: keyof typeof LOCAL_API_KEYS) {
   return createOpenAICompatible({
     name: provider,
     baseURL,
-    apiKey: process.env[LOCAL_API_KEYS[provider]] || undefined,
+    apiKey: readEnvValue([LOCAL_API_KEYS[provider]]),
     supportsStructuredOutputs: provider === "lmstudio",
     includeUsage: true,
   });
@@ -152,7 +152,15 @@ export function getCloudBaseURL(
 ): string | undefined {
   for (const name of BASE_URL_ENV_VARS[provider]) {
     const baseURL = process.env[name]?.trim().replace(/\/+$/, "");
-    if (baseURL) return baseURL;
+    if (baseURL) {
+      const protocol = URL.parse(baseURL)?.protocol;
+      if (protocol !== "http:" && protocol !== "https:") {
+        throw new LoadSettingError({
+          message: `${name} must be an HTTP(S) base URL.`,
+        });
+      }
+      return baseURL;
+    }
     // The SDKs read the variable themselves when no base URL is passed, and
     // take an empty value as the URL.
     delete process.env[name];
@@ -180,6 +188,30 @@ function createHuggingFaceProvider(): ReturnType<typeof createHuggingFace> {
   });
 }
 
+// The SDK signs requests with these values exactly as they are passed.
+function createBedrockProvider(): ReturnType<typeof createAmazonBedrock> {
+  return createAmazonBedrock({
+    baseURL: getCloudBaseURL("bedrock"),
+    region: readEnvValue(["AWS_REGION"]),
+    accessKeyId: readEnvValue(["AWS_ACCESS_KEY_ID"]),
+    secretAccessKey: readEnvValue(["AWS_SECRET_ACCESS_KEY"]),
+    sessionToken: readEnvValue(["AWS_SESSION_TOKEN"]),
+  });
+}
+
+function createVertexProvider(
+  fetch?: typeof globalThis.fetch,
+): ReturnType<typeof createVertex> {
+  return createVertex({
+    // Without an explicit value the SDK reads the variable itself, and a blank
+    // one would select express mode over the project and location.
+    apiKey: readEnvValue(["GOOGLE_VERTEX_API_KEY"]) ?? "",
+    project: readEnvValue(["GOOGLE_VERTEX_PROJECT"]),
+    location: readEnvValue(["GOOGLE_VERTEX_LOCATION"]),
+    fetch,
+  });
+}
+
 const providers = {
   // Creating these per request makes base URLs from --env-file apply.
   openai: lazyProvider(() =>
@@ -199,10 +231,8 @@ const providers = {
   openrouter,
   azure: lazyProvider(createAzureProvider),
   togetherai: lazyProvider(createTogetherAIProvider),
-  bedrock: lazyProvider(() =>
-    createAmazonBedrock({ baseURL: getCloudBaseURL("bedrock") }),
-  ),
-  vertex: lazyProvider(() => createVertex()),
+  bedrock: lazyProvider(createBedrockProvider),
+  vertex: lazyProvider(() => createVertexProvider()),
   ollama: {
     ...lazyProvider(createOllamaProvider),
     rerankingModel: (modelId: string) =>
@@ -274,7 +304,7 @@ function getCustomEndpoint(
     baseURL,
     `customProviders.${provider}.baseURL`,
   ).href.replace(/\/+$/, "");
-  const apiKey = apiKeyEnv ? process.env[apiKeyEnv] : undefined;
+  const apiKey = apiKeyEnv ? readEnvValue([apiKeyEnv]) : undefined;
   if (apiKeyEnv && !apiKey) {
     throw new LoadSettingError({
       message: `Set ${apiKeyEnv} to use provider "${provider}".`,
@@ -310,7 +340,7 @@ export function getModelCacheScope(
   // A Vertex API key selects the global express endpoint, which ignores the
   // project and location.
   const settings =
-    builtIn.data === "vertex" && process.env.GOOGLE_VERTEX_API_KEY
+    builtIn.data === "vertex" && readEnvValue(["GOOGLE_VERTEX_API_KEY"])
       ? ["vertex-express"]
       : (CLOUD_ENDPOINT_ENV_VARS[builtIn.data] ?? []).flatMap((name) => {
           const value = process.env[name]?.trim();
@@ -339,7 +369,7 @@ export function getProviderEndpoint(
   return {
     endpoint,
     endpointKey: keyVar
-      ? process.env[keyVar] || configKey || undefined
+      ? readEnvValue([keyVar]) || configKey || undefined
       : undefined,
   };
 }
@@ -428,6 +458,7 @@ export function getProviderApiKeyEnvVars(
 /**
  * Return the required environment variables that are missing for a provider.
  * Providers with aliased key names are satisfied when any accepted name is set.
+ * A blank value counts as missing.
  * With several credential sets, any complete set is enough; otherwise the
  * result describes the set the user has started to configure.
  */
@@ -443,7 +474,7 @@ export function getMissingProviderEnvVars(
       const accepted = alternatives?.includes(varName)
         ? alternatives
         : [varName];
-      return !accepted.some((name) => env[name]);
+      return !accepted.some((name) => env[name]?.trim());
     });
     if (missingFromSet.length === 0) return [];
     const present = set.length - missingFromSet.length;
@@ -657,7 +688,7 @@ export function resolveModel(
       return createGoogleGenerativeAI({ fetch }).languageModel(modelId);
     }
     if (result.data === "vertex") {
-      return createVertex({ fetch }).languageModel(modelId);
+      return createVertexProvider(fetch).languageModel(modelId);
     }
     throw new ProviderResolutionError(
       `Provider "${provider}" does not support a custom fetch.`,
@@ -723,7 +754,7 @@ export function printProviders(customProviders?: CustomProviders): void {
   }
   for (const [name, { apiKeyEnv }] of entries) {
     const status = apiKeyEnv
-      ? process.env[apiKeyEnv]
+      ? readEnvValue([apiKeyEnv])
         ? "✓ set"
         : "✗ missing"
       : "✓ ready";
