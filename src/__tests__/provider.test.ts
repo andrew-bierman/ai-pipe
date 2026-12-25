@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateText } from "ai";
 import { loadConfig } from "../config.ts";
+import { injectApiKeys } from "../index.ts";
 import {
   acceptsConfigApiKey,
   getMissingProviderEnvVars,
@@ -54,10 +55,8 @@ describe("ModelStringSchema", () => {
     expect(result.modelId).toBe("o1/variant");
   });
 
-  test("handles provider with empty model after slash", () => {
-    const result = ModelStringSchema.parse("openai/");
-    expect(result.provider).toBe("openai");
-    expect(result.modelId).toBe("");
+  test("rejects a provider with an empty model ID", () => {
+    expect(ModelStringSchema.safeParse("openai/").success).toBe(false);
   });
 });
 
@@ -358,17 +357,16 @@ describe("parseModel edge cases", () => {
     expect(result.modelId).toBe("model");
   });
 
-  test("handles slash at end", () => {
-    const result = parseModel("openai/");
-    expect(result.provider).toBe("openai");
-    expect(result.modelId).toBe("");
-  });
-
-  test("handles just a slash", () => {
-    const result = parseModel("/");
-    expect(result.provider).toBe("");
-    expect(result.modelId).toBe("");
-  });
+  test.each(["openai/", "edge/ ", "/"])(
+    "rejects %p, which has no model ID, with a readable message",
+    (model) => {
+      expect(() => parseModel(model)).toThrow(
+        new ProviderResolutionError(
+          `Model "${model}" has no model ID. Use the provider/model-id format, such as openai/gpt-4o.`,
+        ),
+      );
+    },
+  );
 });
 
 // ── registry ───────────────────────────────────────────────────────────
@@ -716,15 +714,6 @@ function expectExplicitApiKey(
   }
 }
 
-function injectConfigApiKeys(config: Awaited<ReturnType<typeof loadConfig>>) {
-  for (const [provider, key] of Object.entries(config.apiKeys ?? {})) {
-    const providerId = ProviderIdSchema.safeParse(provider);
-    if (!providerId.success) continue;
-    const keyVar = getProviderConfigEnvVar(providerId.data);
-    if (keyVar && !process.env[keyVar]) process.env[keyVar] = key;
-  }
-}
-
 describe("provider credential resolution", () => {
   const originalEnv = { ...process.env };
 
@@ -792,6 +781,25 @@ describe("provider credential resolution", () => {
     });
   }
 
+  for (const { id, aiPipeEnv, sdkEnv } of CREDENTIAL_PROVIDERS) {
+    test(`${id} reports ${sdkEnv} as the key in use when only it is set`, () => {
+      clearCredentialEnv();
+      expect(getProviderConfigEnvVar(id)).toBe(aiPipeEnv);
+      process.env[sdkEnv] = "k";
+      expect(getProviderConfigEnvVar(id)).toBe(sdkEnv);
+      process.env[aiPipeEnv] = "k";
+      expect(getProviderConfigEnvVar(id)).toBe(aiPipeEnv);
+    });
+
+    test(`${id} keeps a key from ${sdkEnv} over apiKeys.json`, () => {
+      clearCredentialEnv();
+      process.env[sdkEnv] = "from-env";
+      expect(injectApiKeys({ apiKeys: { [id]: "from-config" } }).size).toBe(0);
+      expect(process.env[sdkEnv]).toBe("from-env");
+      expect(process.env[aiPipeEnv]).toBeUndefined();
+    });
+  }
+
   test("azure honors AZURE_RESOURCE_NAME when constructing the provider", async () => {
     clearCredentialEnv();
     process.env.AZURE_AI_API_KEY = "azure-resource-key";
@@ -830,7 +838,7 @@ describe("provider credential resolution", () => {
         expect(CREDENTIAL_ENV_VARS as readonly string[]).toContain(
           configuredEnvVar ?? "",
         );
-        injectConfigApiKeys(config);
+        injectApiKeys(config);
         if (provider.id === "azure") {
           process.env.AZURE_BASE_URL = "https://azure.example.test/openai/v1";
         }
@@ -855,7 +863,7 @@ describe("provider credential resolution", () => {
         JSON.stringify({ azure: "azure-config-resource-key" }),
       );
       const config = await loadConfig(dir);
-      injectConfigApiKeys(config);
+      injectApiKeys(config);
       process.env.AZURE_RESOURCE_NAME = "config-resource";
 
       const requests = await captureModelRequest(
@@ -886,7 +894,7 @@ describe("provider credential resolution", () => {
         JSON.stringify({ azure: "azure-config-base-url-key" }),
       );
       const config = await loadConfig(dir);
-      injectConfigApiKeys(config);
+      injectApiKeys(config);
       process.env.AZURE_BASE_URL = "https://azure-proxy.example.test/openai/v1";
 
       const requests = await captureModelRequest(
@@ -979,6 +987,62 @@ describe("alternative credential sets", () => {
         UnknownProviderError,
       );
     }
+  });
+});
+
+describe("cloud base URLs", () => {
+  const originalEnv = { ...process.env };
+  afterEach(() => {
+    process.env = { ...originalEnv };
+  });
+
+  const RUNTIME = "AWS_ENDPOINT_URL_BEDROCK_RUNTIME";
+  const PROXY = "https://proxy.test/v1";
+  const cases: [string, Record<string, string>, string][] = [
+    ["openai", { OPENAI_BASE_URL: "" }, "https://api.openai.com/v1/"],
+    ["openai", { OPENAI_BASE_URL: "  " }, "https://api.openai.com/v1/"],
+    ["openai", { OPENAI_BASE_URL: ` ${PROXY}// ` }, `${PROXY}/responses`],
+    ["anthropic", { ANTHROPIC_BASE_URL: "" }, "https://api.anthropic.com/v1/"],
+    ["anthropic", { ANTHROPIC_BASE_URL: `${PROXY}// ` }, `${PROXY}/messages`],
+    [
+      "azure",
+      { AZURE_BASE_URL: "", AZURE_RESOURCE_NAME: "team" },
+      "https://team.openai.azure.com/",
+    ],
+    ["azure", { AZURE_BASE_URL: `${PROXY}// ` }, `${PROXY}/responses`],
+    [
+      "bedrock",
+      { AWS_ENDPOINT_URL: "", [RUNTIME]: "" },
+      "https://bedrock-runtime.us-east-1.amazonaws.com/model/",
+    ],
+    ["bedrock", { AWS_ENDPOINT_URL: `${PROXY}// ` }, `${PROXY}/model/`],
+    ["bedrock", { AWS_ENDPOINT_URL: PROXY, [RUNTIME]: "" }, `${PROXY}/model/`],
+    [
+      "bedrock",
+      { AWS_ENDPOINT_URL: "https://other.test", [RUNTIME]: `${PROXY}/` },
+      `${PROXY}/model/`,
+    ],
+  ];
+  test.each(cases)("%s with %j requests %s", async (provider, env, url) => {
+    for (const name of [
+      "OPENAI_BASE_URL",
+      "ANTHROPIC_BASE_URL",
+      "AZURE_BASE_URL",
+      "AZURE_RESOURCE_NAME",
+      "AWS_ENDPOINT_URL",
+      RUNTIME,
+    ])
+      delete process.env[name];
+    Object.assign(process.env, {
+      OPENAI_API_KEY: "k",
+      ANTHROPIC_API_KEY: "k",
+      AZURE_API_KEY: "k",
+      AWS_BEARER_TOKEN_BEDROCK: "k",
+      AWS_REGION: "us-east-1",
+      ...env,
+    });
+    const requests = await captureModelRequest(resolveModel(`${provider}/m`));
+    expect(requireRequest(requests).url).toStartWith(url);
   });
 });
 

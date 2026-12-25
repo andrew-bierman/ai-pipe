@@ -2,6 +2,7 @@ import { type LanguageModel, type ModelMessage, streamText } from "ai";
 import { assertComplete, finishWarning } from "./completion.ts";
 import type { UsageInfo } from "./cost.ts";
 import { calculateCost, formatCost, parseModelString } from "./cost.ts";
+import { formatError } from "./execute.ts";
 import { renderMarkdown } from "./markdown.ts";
 import type { RequestOptions } from "./options.ts";
 import { formatResponseStats } from "./stats.ts";
@@ -95,6 +96,8 @@ export async function startChat(options: ChatOptions): Promise<void> {
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let closing = false;
+  let overBudget = false;
+  let outputFailed = false;
   const interactive = process.stdin.isTTY && process.stdout.isTTY;
   const view = interactive
     ? (await import("./chat-tui.ts")).createChatTui({
@@ -117,6 +120,24 @@ export async function startChat(options: ChatOptions): Promise<void> {
     else close();
   }
 
+  function terminate() {
+    // Scripts need the status that shells use for SIGTERM.
+    if (!interactive) process.exitCode = 143;
+    close();
+  }
+
+  // Not removed on exit: a broken pipe can be reported after the last write.
+  function onStdoutError(error: NodeJS.ErrnoException) {
+    if (outputFailed) return;
+    outputFailed = true;
+    // A reader such as `head` closing the pipe is not an error.
+    if (error.code !== "EPIPE") {
+      console.error(`Error: Could not write output: ${error.message}`);
+      process.exitCode = 1;
+    }
+    close();
+  }
+
   // The running cost is kept: clearing the context does not refund it.
   function reset() {
     messages.length = 0;
@@ -137,12 +158,26 @@ export async function startChat(options: ChatOptions): Promise<void> {
     };
   }
   process.on("SIGINT", interrupt);
-  process.on("SIGTERM", close);
+  process.on("SIGTERM", terminate);
+  process.stdout.on("error", onStdoutError);
   try {
     while (!closing) {
       const input = (await view.read())?.trim();
-      if (input === undefined || EXIT_COMMANDS.has(input.toLowerCase())) break;
+      // Closing ends the input, which can hand back a half-typed prompt.
+      if (
+        closing ||
+        input === undefined ||
+        EXIT_COMMANDS.has(input.toLowerCase())
+      )
+        break;
       if (!input) continue;
+      if (overBudget) {
+        view.notice(
+          `Error: Stopped because the session passed the budget of $${options.budget}.`,
+        );
+        process.exitCode = 1;
+        break;
+      }
       const command = input.toLowerCase();
       if (command === "/help") {
         view.notice(
@@ -195,7 +230,8 @@ export async function startChat(options: ChatOptions): Promise<void> {
             ({ model, modelString } = options.resolveChatModel(id));
             view.setModel(modelString);
           } catch (error) {
-            view.notice(error instanceof Error ? error.message : String(error));
+            if (!interactive) process.exitCode = 1;
+            view.notice(formatError(error));
           }
         } else view.notice(`Model: ${modelString}`);
         continue;
@@ -222,6 +258,7 @@ export async function startChat(options: ChatOptions): Promise<void> {
       const filter = createTerminalFilter();
       let streamError: unknown;
       let usage: UsageInfo | undefined;
+      let failed = false;
       let warning: string | undefined;
       const controller = new AbortController();
       active = controller;
@@ -247,6 +284,8 @@ export async function startChat(options: ChatOptions): Promise<void> {
         if (controller.signal.aborted) throw controller.signal.reason;
         if (streamError) throw streamError;
         const finishReason = await result.finishReason;
+        // Read before the check below: a failed turn can still cost money.
+        usage = await result.usage;
         assertComplete({
           finishReason,
           rawFinishReason: await result.rawFinishReason,
@@ -254,7 +293,6 @@ export async function startChat(options: ChatOptions): Promise<void> {
         });
         warning = finishWarning({ finishReason });
         if (!text.trim()) warning ??= "The model returned an empty response.";
-        usage = await result.usage;
         // An empty reply is left out: providers reject it in later requests.
         if (text.trim()) {
           if (retry) messages.length = lastPromptIndex;
@@ -271,16 +309,17 @@ export async function startChat(options: ChatOptions): Promise<void> {
           view.notice(
             controller.signal.aborted
               ? "Response cancelled."
-              : `Error: ${error instanceof Error ? error.message : String(error)}`,
+              : `Error: ${formatError(error, modelString)}`,
           );
         }
-        continue;
+        if (!usage) continue;
+        failed = true;
       } finally {
         active = undefined;
       }
       if (closing) break;
       const elapsedMs = performance.now() - started;
-      update(shown, true);
+      if (!failed) update(shown, true);
       if (warning) view.notice(warning);
       if (options.showStats)
         view.notice(formatResponseStats({ usage, elapsedMs, firstTextMs }));
@@ -304,6 +343,11 @@ export async function startChat(options: ChatOptions): Promise<void> {
         );
       }
       if (options.budget !== undefined && totalCost > options.budget) {
+        // Piped input holds prompts, not an answer to this question.
+        if (!interactive) {
+          overBudget = true;
+          continue;
+        }
         const answer = (
           await view.read(
             `Budget exceeded ($${totalCost.toFixed(4)}). Continue? [y/N]`,
@@ -317,7 +361,7 @@ export async function startChat(options: ChatOptions): Promise<void> {
   } finally {
     globalThis.AI_SDK_LOG_WARNINGS = warningLogger;
     process.off("SIGINT", interrupt);
-    process.off("SIGTERM", close);
+    process.off("SIGTERM", terminate);
     close();
     if (options.showCost && totalCost > 0) {
       console.error(

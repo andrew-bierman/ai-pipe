@@ -1,28 +1,64 @@
+import { ChildProcess } from "node:child_process";
 import { createMCPClient, type MCPClient } from "@ai-sdk/mcp";
 import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
 import type { Tool } from "ai";
 import { z } from "zod";
+import { sanitizeForTerminal } from "./terminal.ts";
 
 /** Schema for a single stdio-based MCP server configuration. */
 export const StdioServerConfigSchema = z.object({
+  // Other tools write this in their `mcpServers` entries.
+  type: z.literal("stdio").optional(),
   command: z.string(),
   args: z.array(z.string()).optional(),
   env: z.record(z.string(), z.string()).optional(),
+  cwd: z.string().optional(),
+  disabled: z.boolean().optional(),
 });
 
-/** Schema for a single URL-based (SSE) MCP server configuration. */
+/** Schema for a single URL-based MCP server configuration. */
 export const URLServerConfigSchema = z.object({
   url: z.string().url(),
+  /** "http" is streamable HTTP. Defaults to "sse". */
+  type: z
+    .enum(["http", "streamable-http", "sse"])
+    .transform((type) => (type === "streamable-http" ? "http" : type))
+    .optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  disabled: z.boolean().optional(),
 });
 
-/** Schema for a single MCP server entry (stdio or SSE). */
-export const ServerConfigSchema = z.union([
-  StdioServerConfigSchema,
-  URLServerConfigSchema,
-]);
+/** A single MCP server configuration (stdio or URL). */
+export type ServerConfig =
+  | z.infer<typeof StdioServerConfigSchema>
+  | z.infer<typeof URLServerConfigSchema>;
 
-/** A single MCP server configuration (stdio or SSE). */
-export type ServerConfig = z.infer<typeof ServerConfigSchema>;
+/**
+ * Schema for a single MCP server entry (stdio or URL).
+ *
+ * A z.union would report the failures of both variants, so the keys pick one.
+ */
+export const ServerConfigSchema = z
+  .looseObject({})
+  .transform((entry, ctx): ServerConfig => {
+    const hasUrl = Object.hasOwn(entry, "url");
+    if (hasUrl === Object.hasOwn(entry, "command")) {
+      ctx.addIssue(
+        hasUrl
+          ? 'set either "command" or "url", not both'
+          : 'needs a "command" or a "url"',
+      );
+      return z.NEVER;
+    }
+    const result = (
+      hasUrl ? URLServerConfigSchema : StdioServerConfigSchema
+    ).safeParse(entry);
+    if (result.success) return result.data;
+    for (const { message, path } of result.error.issues) {
+      ctx.addIssue({ code: "custom", message, path });
+    }
+    return z.NEVER;
+  });
 
 /** Schema for the full MCP config file. */
 export const MCPConfigSchema = z.object({
@@ -39,14 +75,37 @@ function isStdioConfig(
   return "command" in config;
 }
 
-/** Metadata for a connected MCP server client. */
-interface ConnectedServer {
-  name: string;
-  client: MCPClient;
+const errorMessage = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
+
+const MAX_ERROR_LENGTH = 300;
+
+/** An error message for display. Servers can put whole pages in theirs. */
+function briefError(error: unknown): string {
+  const message = errorMessage(error).replace(/\s+/g, " ").trim();
+  return message.length > MAX_ERROR_LENGTH
+    ? `${message.slice(0, MAX_ERROR_LENGTH)}…`
+    : message;
+}
+
+function warn(message: string): void {
+  console.warn(sanitizeForTerminal(`Warning: ${message}`, process.stderr));
+}
+
+/** Warn about keys that are ignored, which may be typos. */
+function warnUnknownKeys(where: string, value: object, known: object): void {
+  const unknown = Object.keys(value).filter(
+    (key) => !Object.hasOwn(known, key),
+  );
+  if (unknown.length === 0) return;
+  const keys = unknown.map((key) => JSON.stringify(key)).join(", ");
+  warn(`Ignoring unknown keys in ${where}: ${keys}`);
 }
 
 /**
  * Load and validate an MCP config file from disk.
+ *
+ * A file with `mcpServers` instead of `servers` is also accepted.
  *
  * @param configPath - Absolute or relative path to the MCP config JSON file.
  * @returns The validated MCPConfig object.
@@ -58,9 +117,156 @@ export async function loadMCPConfig(configPath: string): Promise<MCPConfig> {
     throw new Error(`MCP config file not found: ${configPath}`);
   }
 
-  const content = await file.text();
-  const parsed = JSON.parse(content);
-  return MCPConfigSchema.parse(parsed);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${configPath}: ${errorMessage(err)}`);
+  }
+
+  let serversKey = "servers";
+  if (
+    parsed instanceof Object &&
+    "mcpServers" in parsed &&
+    !("servers" in parsed)
+  ) {
+    const { mcpServers, ...rest } = parsed;
+    parsed = { ...rest, servers: mcpServers };
+    serversKey = "mcpServers";
+  }
+
+  const result = MCPConfigSchema.safeParse(parsed);
+  if (result.success) {
+    const raw = parsed as { servers: Record<string, object> };
+    warnUnknownKeys(`MCP config ${configPath}`, raw, MCPConfigSchema.shape);
+    for (const [name, server] of Object.entries(result.data.servers)) {
+      const { shape } = isStdioConfig(server)
+        ? StdioServerConfigSchema
+        : URLServerConfigSchema;
+      warnUnknownKeys(`MCP server "${name}"`, raw.servers[name] ?? {}, shape);
+    }
+    return result.data;
+  }
+  const issues = result.error.issues
+    .map(({ path: [root, ...rest], message }) => {
+      const path = [root === "servers" ? serversKey : root, ...rest];
+      return root === undefined ? message : `${path.join(".")}: ${message}`;
+    })
+    .join("; ");
+  throw new Error(`Invalid MCP config ${configPath}: ${issues}`);
+}
+
+/** The SDK has no force-kill and hides the child, so read its private field. */
+function getChildProcess(
+  transport: Experimental_StdioMCPTransport,
+): ChildProcess | undefined {
+  const child = (transport as unknown as { process?: unknown }).process;
+  return child instanceof ChildProcess ? child : undefined;
+}
+
+function waitForExit(child: ChildProcess): Promise<void> {
+  if (
+    child.pid === undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  ) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => child.once("exit", () => resolve()));
+}
+
+/**
+ * Copy an event-stream response so that a broken connection ends the stream
+ * instead of failing it. The SDK does not handle the rejection it gets from
+ * cancelling a failed stream, which would crash the process.
+ *
+ * @param onEnd - Called at the end. A returned string is added to the stream.
+ */
+function withCleanEnd(
+  response: Response,
+  onEnd: () => string | undefined,
+): Response {
+  if (!response.ok || !response.body) return response;
+  const reader = response.body.getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const chunk = await reader.read().catch(() => undefined);
+      if (chunk && !chunk.done) {
+        controller.enqueue(chunk.value);
+        return;
+      }
+      const tail = onEnd();
+      if (tail) controller.enqueue(new TextEncoder().encode(tail));
+      controller.close();
+    },
+    cancel: (reason) => reader.cancel(reason).catch(() => {}),
+  });
+  return new Response(body, response);
+}
+
+/** An event that fails a request. The SDK ignores it if a reply came first. */
+function lostReplyEvent(requestBody: unknown): string | undefined {
+  const { id } = JSON.parse(String(requestBody));
+  if (id === undefined) return undefined;
+  const error = { code: -32000, message: "Connection closed before a reply" };
+  // The blank line ends an event that was cut off.
+  return `\n\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, error })}\n\n`;
+}
+
+/** List every page of a server's tools. */
+async function listTools(client: MCPClient, signal: AbortSignal) {
+  const seen = new Set<string>();
+  let page = await client.listTools({ options: { signal } });
+  const tools = [...page.tools];
+  while (page.nextCursor != null) {
+    const cursor = page.nextCursor;
+    if (seen.has(cursor)) {
+      throw new Error(`tool list repeats the page cursor "${cursor}"`);
+    }
+    seen.add(cursor);
+    page = await client.listTools({ params: { cursor }, options: { signal } });
+    tools.push(...page.tools);
+  }
+  return client.toolsFromDefinitions({ tools });
+}
+
+/** Make a tool's errors say which server they came from. */
+function withServerName(serverName: string, tool: Tool): Tool {
+  const { execute } = tool;
+  if (!execute) return tool;
+  return {
+    ...tool,
+    execute: async (input, options) => {
+      try {
+        return await execute(input, options);
+      } catch (err) {
+        if (options.abortSignal?.aborted) throw err;
+        throw new Error(`MCP server "${serverName}": ${briefError(err)}`, {
+          cause: err,
+        });
+      }
+    },
+  };
+}
+
+/**
+ * Warn about a tool name that some model providers reject.
+ *
+ * Providers disagree: Gemini also allows dots and colons, Gemini and Anthropic
+ * allow 128 characters, and local servers often allow anything.
+ */
+function checkToolName(name: string): void {
+  if (/^[\w-]{1,64}$/.test(name)) return;
+  warn(
+    `Some model providers reject the MCP tool name "${name}". Most allow up to 64 letters, digits, "_" and "-". To change the part before "__", rename the server in the MCP config.`,
+  );
+}
+
+/** A server that is connected or connecting. */
+interface Connection {
+  name: string;
+  tools: Record<string, Tool>;
+  close: () => Promise<void>;
 }
 
 /**
@@ -76,40 +282,65 @@ export async function loadMCPConfig(configPath: string): Promise<MCPConfig> {
  * 4. Call `close()` to disconnect and clean up
  */
 export class MCPManager {
-  private servers: ConnectedServer[] = [];
+  private servers: Connection[] = [];
+  /** Cleanup of servers that failed to connect. */
+  private closing: Promise<void>[] = [];
   private readonly verbose: boolean;
+  private readonly connectTimeoutMs: number;
+  private readonly closeTimeoutMs: number;
 
-  /** @param options.verbose - Show server stderr instead of discarding it. */
-  constructor(options: { verbose?: boolean } = {}) {
+  /**
+   * @param options.verbose - Show server stderr instead of discarding it.
+   * @param options.connectTimeoutMs - Time each server gets to connect and list its tools.
+   * @param options.closeTimeoutMs - Time each server gets to stop before it is killed.
+   */
+  constructor(
+    options: {
+      verbose?: boolean;
+      connectTimeoutMs?: number;
+      closeTimeoutMs?: number;
+    } = {},
+  ) {
     this.verbose = options.verbose ?? false;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 15_000;
+    this.closeTimeoutMs = options.closeTimeoutMs ?? 2_000;
   }
 
   /**
-   * Connect to all MCP servers defined in the config.
+   * Connect to all MCP servers defined in the config and list their tools.
    *
-   * Servers that fail to connect are warned about but do not prevent
-   * other servers from connecting.
+   * Disabled servers are skipped. Servers that fail are warned about but do not prevent other servers from
+   * connecting.
    *
    * @param config - The validated MCP config object.
+   * @param signal - Aborts all connections. `close()` is still needed after.
    */
   async connect(config: MCPConfig, signal?: AbortSignal): Promise<void> {
-    const entries = Object.entries(config.servers);
+    signal?.throwIfAborted();
+    const enabled = Object.entries(config.servers).filter(
+      ([, server]) => !server.disabled,
+    );
+    const results = await Promise.all(
+      enabled.map(async ([name, serverConfig]) => {
+        try {
+          return await this.connectServer(name, serverConfig, signal);
+        } catch (err) {
+          const hint =
+            isStdioConfig(serverConfig) && !this.verbose
+              ? " (run with --verbose to see the server's stderr)"
+              : "";
+          return `Failed to connect to MCP server "${name}": ${briefError(err)}${hint}`;
+        }
+      }),
+    );
 
-    for (const [name, serverConfig] of entries) {
-      signal?.throwIfAborted();
-      try {
-        const connected = await this.connectServer(name, serverConfig, signal);
-        this.servers.push(connected);
-      } catch (err) {
-        signal?.throwIfAborted();
-        const message = err instanceof Error ? err.message : String(err);
-        const hint =
-          isStdioConfig(serverConfig) && !this.verbose
-            ? " (run with --verbose to see the server's stderr)"
-            : "";
-        console.warn(
-          `Warning: Failed to connect to MCP server "${name}": ${message}${hint}`,
-        );
+    this.servers.push(
+      ...results.filter((result) => typeof result === "object"),
+    );
+    signal?.throwIfAborted();
+    for (const result of results) {
+      if (typeof result === "string") {
+        warn(result);
       }
     }
   }
@@ -121,30 +352,105 @@ export class MCPManager {
     name: string,
     config: ServerConfig,
     signal?: AbortSignal,
-  ): Promise<ConnectedServer> {
-    let client: MCPClient;
-    const initializationOptions = signal ? { signal } : undefined;
+  ): Promise<Connection> {
+    // Aborts the setup, and any request still running when close() gives up.
+    const controller = new AbortController();
+    const setupSignal = signal
+      ? AbortSignal.any([signal, controller.signal])
+      : controller.signal;
+    const setupTimer = setTimeout(
+      () =>
+        controller.abort(
+          new Error(`no response within ${this.connectTimeoutMs / 1000}s`),
+        ),
+      this.connectTimeoutMs,
+    );
 
-    if (isStdioConfig(config)) {
-      const transport = new Experimental_StdioMCPTransport({
-        command: config.command,
-        args: config.args,
-        env: config.env,
-        // A pipe that nobody reads would block a server that logs a lot.
-        stderr: this.verbose ? "inherit" : "ignore",
-      });
-      client = await createMCPClient({ transport, initializationOptions });
-    } else {
-      client = await createMCPClient({
-        initializationOptions,
-        transport: {
-          type: "sse",
-          url: config.url,
-        },
-      });
+    let client: MCPClient | undefined;
+    let child: ChildProcess | undefined;
+    const close = async () => {
+      const killTimer = setTimeout(() => {
+        controller.abort();
+        child?.kill("SIGKILL");
+      }, this.closeTimeoutMs);
+      await client?.close().catch(() => {});
+      if (child) await waitForExit(child);
+      clearTimeout(killTimer);
+    };
+
+    try {
+      const initializationOptions = { signal: setupSignal };
+      if (isStdioConfig(config)) {
+        const transport = new Experimental_StdioMCPTransport({
+          command: config.command,
+          args: config.args,
+          env: config.env,
+          cwd: config.cwd,
+          // A pipe that nobody reads would block a server that logs a lot.
+          stderr: this.verbose ? "inherit" : "ignore",
+        });
+        const connecting = createMCPClient({
+          transport,
+          initializationOptions,
+        });
+        child = getChildProcess(transport);
+        client = await connecting;
+      } else {
+        const type = config.type ?? "sse";
+        let disconnected = false;
+        const fetchStream = async (
+          input: string | URL | Request,
+          init?: RequestInit,
+        ) => {
+          const response = await fetch(input, {
+            ...init,
+            // The SDK sends the final DELETE without a signal.
+            signal: init?.signal ?? controller.signal,
+          });
+          if (type === "sse") {
+            if (init?.method === "POST") return response;
+            return withCleanEnd(response, () => {
+              // The SDK closed the stream, and may have a better error.
+              if (init?.signal?.aborted) return undefined;
+              disconnected = true;
+              controller.abort(new Error("the server closed the connection"));
+              return undefined;
+            });
+          }
+          const isStream = response.headers
+            .get("content-type")
+            ?.includes("text/event-stream");
+          if (init?.method !== "POST" || !isStream) return response;
+          return withCleanEnd(response, () => lostReplyEvent(init.body));
+        };
+        client = await createMCPClient({
+          initializationOptions,
+          transport: {
+            type,
+            url: config.url,
+            headers: config.headers,
+            fetch: Object.assign(fetchStream, { preconnect: fetch.preconnect }),
+          },
+          // Errors before the end of the stream are harmless, such as a message
+          // that does not parse. The one after it means that no reply can come.
+          onUncaughtError: () => {
+            if (disconnected) void client?.close();
+          },
+        });
+      }
+
+      const tools: Record<string, Tool> = {};
+      const listed = await listTools(client, setupSignal);
+      for (const [toolName, tool] of Object.entries(listed)) {
+        tools[toolName] = withServerName(name, tool as Tool);
+      }
+      return { name, tools, close };
+    } catch (err) {
+      this.closing.push(close());
+      throw controller.signal.aborted ? controller.signal.reason : err;
+    } finally {
+      clearTimeout(setupTimer);
     }
-
-    return { name, client };
   }
 
   /**
@@ -159,13 +465,11 @@ export class MCPManager {
     allowedNames?: ReadonlySet<string>,
     signal?: AbortSignal,
   ): Promise<Record<string, Tool>> {
+    signal?.throwIfAborted();
     const tools: Record<string, Tool> = {};
 
     for (const server of this.servers) {
-      const serverTools = signal
-        ? await this.getToolsWithSignal(server.client, signal)
-        : await server.client.tools();
-      for (const [toolName, toolDef] of Object.entries(serverTools)) {
+      for (const [toolName, toolDef] of Object.entries(server.tools)) {
         const prefixedName = `${server.name}__${toolName}`;
         if (allowedNames) {
           if (!allowedNames.has(prefixedName)) continue;
@@ -174,25 +478,13 @@ export class MCPManager {
               `Ambiguous MCP tool name "${prefixedName}". Rename one of the servers in the MCP config.`,
             );
           }
+          checkToolName(prefixedName);
         }
-        tools[prefixedName] = toolDef as Tool;
+        tools[prefixedName] = toolDef;
       }
     }
 
     return tools;
-  }
-
-  private async getToolsWithSignal(client: MCPClient, signal: AbortSignal) {
-    let page = await client.listTools({ options: { signal } });
-    const tools = [...page.tools];
-    while (page.nextCursor != null) {
-      page = await client.listTools({
-        params: { cursor: page.nextCursor },
-        options: { signal },
-      });
-      tools.push(...page.tools);
-    }
-    return client.toolsFromDefinitions({ tools });
   }
 
   /**
@@ -203,16 +495,15 @@ export class MCPManager {
   }
 
   /**
-   * Gracefully disconnect from all MCP servers and clean up resources.
+   * Disconnect from all MCP servers, killing any that do not stop in time.
    */
   async close(): Promise<void> {
-    for (const server of this.servers) {
-      try {
-        await server.client.close();
-      } catch {
-        // Silently ignore close errors during cleanup
-      }
-    }
+    const closing = [
+      ...this.closing,
+      ...this.servers.map((server) => server.close()),
+    ];
     this.servers = [];
+    this.closing = [];
+    await Promise.all(closing);
   }
 }

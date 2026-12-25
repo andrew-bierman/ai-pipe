@@ -101,7 +101,7 @@ function createLocalProvider(provider: keyof typeof LOCAL_API_KEYS) {
     baseURL,
     apiKey: process.env[LOCAL_API_KEYS[provider]] || undefined,
     supportsStructuredOutputs: provider === "lmstudio",
-    includeUsage: provider === "lmstudio",
+    includeUsage: true,
   });
 }
 
@@ -138,11 +138,33 @@ function readEnvValue(names: readonly string[]): string | undefined {
   return undefined;
 }
 
+/** Base URL variables of the cloud SDKs, highest precedence first. */
+const BASE_URL_ENV_VARS = {
+  openai: ["OPENAI_BASE_URL"],
+  anthropic: ["ANTHROPIC_BASE_URL"],
+  azure: ["AZURE_BASE_URL"],
+  bedrock: ["AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "AWS_ENDPOINT_URL"],
+} as const;
+
+/** The configured base URL of a cloud provider, without trailing slashes. */
+export function getCloudBaseURL(
+  provider: keyof typeof BASE_URL_ENV_VARS,
+): string | undefined {
+  for (const name of BASE_URL_ENV_VARS[provider]) {
+    const baseURL = process.env[name]?.trim().replace(/\/+$/, "");
+    if (baseURL) return baseURL;
+    // The SDKs read the variable themselves when no base URL is passed, and
+    // take an empty value as the URL.
+    delete process.env[name];
+  }
+  return undefined;
+}
+
 function createAzureProvider(): ReturnType<typeof createAzure> {
   return createAzure({
     apiKey: readEnvValue(AZURE_API_KEY_ENV_VARS),
     resourceName: process.env.AZURE_RESOURCE_NAME?.trim() || undefined,
-    baseURL: process.env.AZURE_BASE_URL?.trim() || undefined,
+    baseURL: getCloudBaseURL("azure"),
   });
 }
 
@@ -159,10 +181,13 @@ function createHuggingFaceProvider(): ReturnType<typeof createHuggingFace> {
 }
 
 const providers = {
-  // These SDKs read their *_BASE_URL variable when created. Creating them per
-  // request makes values from --env-file apply.
-  openai: lazyProvider(() => createOpenAI()),
-  anthropic: lazyProvider(() => createAnthropic()),
+  // Creating these per request makes base URLs from --env-file apply.
+  openai: lazyProvider(() =>
+    createOpenAI({ baseURL: getCloudBaseURL("openai") }),
+  ),
+  anthropic: lazyProvider(() =>
+    createAnthropic({ baseURL: getCloudBaseURL("anthropic") }),
+  ),
   google,
   perplexity,
   xai,
@@ -174,7 +199,9 @@ const providers = {
   openrouter,
   azure: lazyProvider(createAzureProvider),
   togetherai: lazyProvider(createTogetherAIProvider),
-  bedrock: lazyProvider(() => createAmazonBedrock()),
+  bedrock: lazyProvider(() =>
+    createAmazonBedrock({ baseURL: getCloudBaseURL("bedrock") }),
+  ),
   vertex: lazyProvider(() => createVertex()),
   ollama: {
     ...lazyProvider(createOllamaProvider),
@@ -228,6 +255,8 @@ export const CustomProvidersSchema = z.record(
       .string()
       .regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
       .optional(),
+    /** Set to false for servers that reject `stream_options`. */
+    includeUsage: z.boolean().optional(),
   }),
 );
 
@@ -257,14 +286,9 @@ function getCustomEndpoint(
 /** Environment settings the cloud SDKs read to choose an endpoint. */
 const CLOUD_ENDPOINT_ENV_VARS: Partial<Record<ProviderId, readonly string[]>> =
   {
-    openai: ["OPENAI_BASE_URL"],
-    anthropic: ["ANTHROPIC_BASE_URL"],
-    azure: ["AZURE_BASE_URL", "AZURE_RESOURCE_NAME"],
-    bedrock: [
-      "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
-      "AWS_ENDPOINT_URL",
-      "AWS_REGION",
-    ],
+    ...BASE_URL_ENV_VARS,
+    azure: [...BASE_URL_ENV_VARS.azure, "AZURE_RESOURCE_NAME"],
+    bedrock: [...BASE_URL_ENV_VARS.bedrock, "AWS_REGION"],
     vertex: ["GOOGLE_VERTEX_PROJECT", "GOOGLE_VERTEX_LOCATION"],
   };
 
@@ -442,7 +466,10 @@ export function acceptsConfigApiKey(provider: string): boolean {
   return !MULTI_CREDENTIAL_PROVIDERS.has(provider);
 }
 
-/** Environment variable populated by an entry in the CLI's apiKeys config. */
+/**
+ * Environment variable populated by an entry in the CLI's apiKeys config. For
+ * providers with aliases, this is the one that is in use, if any is set.
+ */
 export function getProviderConfigEnvVar(
   provider: ProviderId,
 ): string | undefined {
@@ -455,7 +482,11 @@ export function getProviderConfigEnvVar(
       // Older configurations stored the host in apiKeys.json.
       return LOCAL_ENDPOINTS.ollama.envVar;
     default:
-      return PROVIDER_ENV_VARS[provider][0];
+      return (
+        PROVIDER_ENV_VAR_ALTERNATIVES[provider]?.find((name) =>
+          process.env[name]?.trim(),
+        ) ?? PROVIDER_ENV_VARS[provider][0]
+      );
   }
 }
 
@@ -469,6 +500,10 @@ export function getProviderConfigEnvVar(
 export const ModelStringSchema = z
   .string()
   .min(1, "Model string cannot be empty")
+  .refine((val) => val.slice(val.indexOf("/") + 1).trim(), {
+    error: ({ input }) =>
+      `Model "${input}" has no model ID. Use the provider/model-id format, such as openai/gpt-4o.`,
+  })
   .transform((val) => {
     const slashIndex = val.indexOf("/");
     if (slashIndex === -1) {
@@ -493,10 +528,15 @@ export type ParsedModel = z.infer<typeof ModelStringSchema>;
  *
  * @param modelString - A string in "provider/model-id" format (e.g., "openai/gpt-4o").
  * @returns A parsed model object.
- * @throws If the model string is empty.
+ * @throws {ProviderResolutionError} If the model string or its model ID is empty.
  */
 export function parseModel(modelString: string): ParsedModel {
-  return ModelStringSchema.parse(modelString);
+  const result = ModelStringSchema.safeParse(modelString);
+  if (result.success) return result.data;
+  // A ZodError's own message is a JSON dump of its issues.
+  throw new ProviderResolutionError(
+    result.error.issues[0]?.message ?? "Invalid model string",
+  );
 }
 
 /** Base error thrown when resolving a model provider fails. */
@@ -567,6 +607,7 @@ export function resolveModel(
       name: provider,
       baseURL: custom.endpoint,
       apiKey: custom.endpointKey,
+      includeUsage: customProviders?.[provider]?.includeUsage ?? true,
     }).languageModel(modelId);
   }
 

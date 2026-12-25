@@ -34,6 +34,12 @@ export const CachedResponseSchema = z.object({
   finishReason: z.string(),
   timestamp: z.number(),
   model: z.string(),
+  // Optional: entries written by older versions do not have these.
+  sources: z
+    .array(z.looseObject({ type: z.literal("source"), sourceType: z.string() }))
+    .optional(),
+  reasoningText: z.string().optional(),
+  providerMetadata: z.record(z.string(), z.unknown()).optional(),
 });
 
 export type CachedResponse = z.infer<typeof CachedResponseSchema>;

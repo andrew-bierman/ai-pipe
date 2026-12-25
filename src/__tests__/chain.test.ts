@@ -70,10 +70,32 @@ describe("loadChainConfig", () => {
   test("throws on invalid schema (missing prompt field)", async () => {
     const dir = makeTmpDir();
     const configPath = join(dir, "chain.json");
-    const invalidConfig = [{ model: "openai/gpt-4o" }];
+    const invalidConfig = [{ prompt: "ok" }, { model: "openai/gpt-4o" }];
     await Bun.write(configPath, JSON.stringify(invalidConfig));
 
-    await expect(loadChainConfig(configPath)).rejects.toThrow();
+    const error = await loadChainConfig(configPath).catch((e) => e);
+    expect(error.message).toStartWith(
+      `Invalid chain config ${configPath}: step 2 prompt: `,
+    );
+    expect(error.message).not.toContain("\n");
+
+    rmSync(dir, { recursive: true });
+  });
+
+  test("rejects misspelled keys and names them", async () => {
+    const dir = makeTmpDir();
+    const configPath = join(dir, "chain.json");
+    await Bun.write(
+      configPath,
+      JSON.stringify([{ prompt: "ok", sytem: "x", Model: "openai/gpt-4o" }]),
+    );
+
+    const error = await loadChainConfig(configPath).catch((e) => e);
+    expect(error.message).toStartWith(
+      `Invalid chain config ${configPath}: step 1: `,
+    );
+    expect(error.message).toContain('"sytem"');
+    expect(error.message).toContain('"Model"');
 
     rmSync(dir, { recursive: true });
   });
@@ -83,7 +105,9 @@ describe("loadChainConfig", () => {
     const configPath = join(dir, "chain.json");
     await Bun.write(configPath, JSON.stringify([]));
 
-    await expect(loadChainConfig(configPath)).rejects.toThrow();
+    await expect(loadChainConfig(configPath)).rejects.toThrow(
+      `Invalid chain config ${configPath}: Chain must have at least one step`,
+    );
 
     rmSync(dir, { recursive: true });
   });
@@ -93,7 +117,9 @@ describe("loadChainConfig", () => {
     const configPath = join(dir, "chain.json");
     await Bun.write(configPath, "not valid json {{{");
 
-    await expect(loadChainConfig(configPath)).rejects.toThrow();
+    await expect(loadChainConfig(configPath)).rejects.toThrow(
+      `Invalid JSON in chain config ${configPath}: `,
+    );
 
     rmSync(dir, { recursive: true });
   });
@@ -171,49 +197,6 @@ describe("ChainStepsSchema", () => {
       prompt: "not an array",
     });
     expect(result.success).toBe(false);
-  });
-});
-
-// ── {{input}} replacement ────────────────────────────────────────────────
-
-describe("{{input}} replacement", () => {
-  test("replaces single {{input}} in prompt", () => {
-    const prompt = "Translate to French: {{input}}";
-    const result = prompt.replace(/\{\{input\}\}/g, "Hello world");
-    expect(result).toBe("Translate to French: Hello world");
-  });
-
-  test("replaces multiple {{input}} in one prompt", () => {
-    const prompt = "Compare {{input}} with {{input}} and provide differences.";
-    const result = prompt.replace(/\{\{input\}\}/g, "test data");
-    expect(result).toBe(
-      "Compare test data with test data and provide differences.",
-    );
-  });
-
-  test("handles prompt with no {{input}} placeholder", () => {
-    const prompt = "Just a static prompt with no placeholder.";
-    const result = prompt.replace(/\{\{input\}\}/g, "replacement");
-    expect(result).toBe("Just a static prompt with no placeholder.");
-  });
-
-  test("handles empty input string", () => {
-    const prompt = "Process this: {{input}}";
-    const result = prompt.replace(/\{\{input\}\}/g, "");
-    expect(result).toBe("Process this: ");
-  });
-
-  test("handles multi-line input", () => {
-    const prompt = "Analyze:\n{{input}}\nEnd.";
-    const input = "line 1\nline 2\nline 3";
-    const result = prompt.replace(/\{\{input\}\}/g, input);
-    expect(result).toBe("Analyze:\nline 1\nline 2\nline 3\nEnd.");
-  });
-
-  test("does not replace other {{variable}} placeholders", () => {
-    const prompt = "{{input}} and {{other}}";
-    const result = prompt.replace(/\{\{input\}\}/g, "replaced");
-    expect(result).toBe("replaced and {{other}}");
   });
 });
 
@@ -315,5 +298,91 @@ describe("executeChain {{input}} substitution patterns", () => {
     });
 
     expect(userPromptTexts(model)).toEqual([`Payload: ${input}`]);
+  });
+});
+
+// ── executeChain failures ────────────────────────────────────────────────
+
+describe("executeChain failures", () => {
+  const twoSteps = [
+    { prompt: "First: {{input}}" },
+    { prompt: "Second: {{input}}" },
+  ];
+  const base = {
+    steps: twoSteps,
+    initialInput: "seed",
+    defaultModelString: "openai/gpt-4o",
+    config: {},
+  };
+
+  test("stops when a non-final step returns blank output", async () => {
+    const model = createStubModel([" \n", "final"]);
+    await expect(
+      executeChain({ ...base, defaultModel: model }),
+    ).rejects.toThrow("Step 1 returned an empty response");
+    expect(model.doGenerateCalls).toHaveLength(1);
+  });
+
+  test("allows a blank final step", async () => {
+    const model = createStubModel(["first", ""]);
+    const result = await executeChain({ ...base, defaultModel: model });
+    expect(result.text).toBe("");
+  });
+
+  test("prefixes an API error with the step and model and keeps the cause", async () => {
+    const apiError = Object.assign(new Error("Unauthorized"), {
+      statusCode: 401,
+    });
+    const stub = createStubModel(["first"]);
+    const model = new MockLanguageModelV3({
+      doGenerate: async (options) => {
+        if (model.doGenerateCalls.length > 1) throw apiError;
+        return stub.doGenerate(options);
+      },
+    });
+    const error = await executeChain({ ...base, defaultModel: model }).catch(
+      (e) => e,
+    );
+    expect(error.message).toBe(
+      "Step 2 (openai/gpt-4o): Invalid API key. Check your OPENAI_API_KEY.",
+    );
+    expect(error.cause).toBe(apiError);
+  });
+
+  test("rethrows the original error when a request is aborted", async () => {
+    const controller = new AbortController();
+    const reason = new Error("Interrupted.");
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => {
+        controller.abort(reason);
+        throw reason;
+      },
+    });
+    const error = await executeChain({
+      ...base,
+      defaultModel: model,
+      abortSignal: controller.signal,
+    }).catch((e) => e);
+    expect(error).toBe(reason);
+  });
+
+  test("does not start the next step after an abort", async () => {
+    const controller = new AbortController();
+    const reason = new Error("Interrupted.");
+    const stub = createStubModel(["first", "second"]);
+    const model = new MockLanguageModelV3({
+      doGenerate: async (options) => {
+        const result = await stub.doGenerate(options);
+        controller.abort(reason);
+        return result;
+      },
+    });
+    const error = await executeChain({
+      ...base,
+      defaultModel: model,
+      abortSignal: controller.signal,
+    }).catch((e) => e);
+    expect(error).toBe(reason);
+    expect(model.doGenerateCalls).toHaveLength(1);
   });
 });

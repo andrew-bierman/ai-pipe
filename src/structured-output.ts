@@ -1,5 +1,30 @@
 import { jsonSchema, Output } from "ai";
 import Ajv from "ajv";
+import Ajv2019 from "ajv/dist/2019";
+import Ajv2020 from "ajv/dist/2020";
+
+const DIALECTS: Record<string, typeof Ajv | typeof Ajv2019 | typeof Ajv2020> = {
+  "": Ajv,
+  "json-schema.org/schema": Ajv,
+  "json-schema.org/draft-07/schema": Ajv,
+  "json-schema.org/draft/2019-09/schema": Ajv2019,
+  "json-schema.org/draft/2020-12/schema": Ajv2020,
+};
+
+function compileSchema(definition: object) {
+  const { $schema, ...schema } = definition as { $schema?: unknown };
+  const dialect = String($schema).replace(/^https?:\/\/|#$/g, "");
+  const Validator = $schema === undefined ? Ajv : DIALECTS[dialect];
+  if (!Validator) {
+    throw new Error(
+      `Unsupported JSON Schema dialect ${JSON.stringify($schema)}. Use draft-07, 2019-09, or 2020-12.`,
+    );
+  }
+  // Ajv has no built-in formats, so checking them would only print warnings.
+  return new Validator({ strict: false, validateFormats: false }).compile(
+    schema,
+  );
+}
 
 export async function loadStructuredOutput(path: string) {
   const file = Bun.file(path);
@@ -23,7 +48,7 @@ export async function loadStructuredOutput(path: string) {
     );
   }
 
-  const validate = new Ajv({ strict: false }).compile(definition);
+  const validate = compileSchema(definition);
   const schema = definition as Parameters<typeof jsonSchema>[0];
   return {
     output: Output.object({ schema: jsonSchema(schema) }),

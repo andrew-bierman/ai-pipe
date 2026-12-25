@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -177,22 +177,97 @@ describe("loadMCPConfig", () => {
     rmSync(configPath);
   });
 
-  test("throws on invalid JSON", async () => {
-    const configPath = join(tmpDir, `ai-mcp-invalid-${uid()}.json`);
-    await Bun.write(configPath, "not valid json");
+  async function load(content: unknown) {
+    const path = join(tmpDir, `ai-mcp-${uid()}.json`);
+    await Bun.write(
+      path,
+      typeof content === "string" ? content : JSON.stringify(content),
+    );
+    try {
+      return await loadMCPConfig(path);
+    } catch (err) {
+      return (err as Error).message.replace(path, "PATH");
+    } finally {
+      rmSync(path);
+    }
+  }
 
-    await expect(loadMCPConfig(configPath)).rejects.toThrow();
-
-    rmSync(configPath);
+  test("names the file when the JSON is invalid", async () => {
+    expect(await load('{"servers": }')).toStartWith("Invalid JSON in PATH: ");
   });
 
-  test("throws on invalid config structure", async () => {
-    const configPath = join(tmpDir, `ai-mcp-bad-${uid()}.json`);
-    await Bun.write(configPath, JSON.stringify({ notServers: {} }));
+  test.each([
+    [{ notServers: {} }, "servers: .*expected record"],
+    [[], ".*expected object, received array"],
+    [
+      { servers: { a: { command: 5 } } },
+      "servers\\.a\\.command: .*expected string, received number",
+    ],
+    [
+      { servers: { a: { command: "x", disabled: "yes" } } },
+      "servers\\.a\\.disabled: .*expected boolean",
+    ],
+    [{ servers: { a: { url: "nope" } } }, "servers\\.a\\.url: Invalid URL"],
+    [
+      { servers: { a: { url: "http://x", type: "ws" } } },
+      'servers\\.a\\.type: .*"http"\\|"streamable-http"\\|"sse"',
+    ],
+    [
+      { servers: { a: { command: "x", url: "http://x" } } },
+      'servers\\.a: set either "command" or "url", not both',
+    ],
+    [{ servers: { a: {} } }, 'servers\\.a: needs a "command" or a "url"'],
+    [
+      { mcpServers: { a: { command: 5 } } },
+      "mcpServers\\.a\\.command: .*expected string",
+    ],
+  ])("reports %j on one line", async (config, expected) => {
+    expect(await load(config)).toMatch(
+      new RegExp(`^Invalid MCP config PATH: ${expected}[^\n]*$`),
+    );
+  });
 
-    await expect(loadMCPConfig(configPath)).rejects.toThrow();
+  test("warns once per server about unknown keys and ignores them", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await load({
+        $schema: "x",
+        mcpServers: {
+          a: { command: "x", disabled: false, envv: {}, autoApprove: [] },
+          b: { url: "http://x", header: { A: "sekret" } },
+          c: { command: "x" },
+        },
+      });
+      expect(result).toEqual({
+        servers: {
+          a: { command: "x", disabled: false },
+          b: { url: "http://x" },
+          c: { command: "x" },
+        },
+      } as never);
+      expect(warn.mock.calls.flat()).toEqual([
+        expect.stringMatching(/unknown keys in MCP config .*: "\$schema"$/),
+        'Warning: Ignoring unknown keys in MCP server "a": "envv", "autoApprove"',
+        'Warning: Ignoring unknown keys in MCP server "b": "header"',
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
-    rmSync(configPath);
+  test("accepts streamable-http as an alias of http", async () => {
+    const a = { type: "streamable-http", url: "http://x" };
+    expect(await load({ servers: { a } })).toEqual({
+      servers: { a: { ...a, type: "http" } },
+    } as never);
+  });
+
+  test("accepts mcpServers as an alias, and every documented key", async () => {
+    const servers = {
+      local: { type: "stdio", command: "x", args: ["y"], env: {}, cwd: "/" },
+      remote: { type: "http", url: "http://x", headers: { A: "b" } },
+    };
+    expect(await load({ mcpServers: servers })).toEqual({ servers } as never);
   });
 });
 

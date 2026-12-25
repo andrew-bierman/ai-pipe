@@ -13,43 +13,10 @@ describe("chat module exports", () => {
   });
 
   test("exports EXIT_COMMANDS set", () => {
-    expect(EXIT_COMMANDS).toBeInstanceOf(Set);
-    expect(EXIT_COMMANDS.has("exit")).toBe(true);
-    expect(EXIT_COMMANDS.has("quit")).toBe(true);
-    expect(EXIT_COMMANDS.has("/bye")).toBe(true);
+    expect([...EXIT_COMMANDS]).toEqual(["exit", "quit", "/bye"]);
   });
 
   test("exports CLEAR_COMMAND constant", () => {
-    expect(CLEAR_COMMAND).toBe("/clear");
-  });
-});
-
-// ── Exit commands ───────────────────────────────────────────────────────
-
-describe("exit commands", () => {
-  test("recognizes exit", () => {
-    expect(EXIT_COMMANDS.has("exit")).toBe(true);
-  });
-
-  test("recognizes quit", () => {
-    expect(EXIT_COMMANDS.has("quit")).toBe(true);
-  });
-
-  test("recognizes /bye", () => {
-    expect(EXIT_COMMANDS.has("/bye")).toBe(true);
-  });
-
-  test("does not recognize random strings", () => {
-    expect(EXIT_COMMANDS.has("hello")).toBe(false);
-    expect(EXIT_COMMANDS.has("stop")).toBe(false);
-    expect(EXIT_COMMANDS.has("/exit")).toBe(false);
-  });
-});
-
-// ── Clear command ───────────────────────────────────────────────────────
-
-describe("clear command", () => {
-  test("is /clear", () => {
     expect(CLEAR_COMMAND).toBe("/clear");
   });
 });
@@ -96,20 +63,14 @@ describe("CLI: --chat flag", () => {
 
 describe("ChatOptions validation", () => {
   test("startChat rejects when called with invalid model", async () => {
-    // startChat expects a LanguageModel; passing null should throw
-    try {
-      await startChat({
+    await expect(
+      startChat({
         // @ts-expect-error testing invalid model input
         model: null,
         modelString: "test/model",
         markdown: false,
         showCost: false,
-      });
-      // Should not reach here
-      expect(true).toBe(false);
-    } catch {
-      // Expected to throw
-      expect(true).toBe(true);
-    }
+      }),
+    ).rejects.toThrow("Chat requires a model.");
   });
 });

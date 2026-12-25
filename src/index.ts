@@ -5,7 +5,7 @@ import { defineCommand, renderUsage, runMain, showUsage } from "citty";
 
 import pkg from "../package.json";
 import { buildCacheKey, clearCache } from "./cache.ts";
-import { executeChain, loadChainConfig } from "./chain.ts";
+import { type ChainStep, executeChain, loadChainConfig } from "./chain.ts";
 import { startChat } from "./chat.ts";
 import { CLI_ARGS, CLI_SUBCOMMANDS } from "./cli-meta.ts";
 import { generateCompletions } from "./completions.ts";
@@ -455,7 +455,7 @@ export function formatModelDiagnostics({
  *
  * @returns The variables that were filled in.
  */
-function injectApiKeys(config: Config): Set<string> {
+export function injectApiKeys(config: Config): Set<string> {
   const injected = new Set<string>();
   for (const [provider, key] of Object.entries(config.apiKeys ?? {})) {
     const providerId = ProviderIdSchema.safeParse(provider);
@@ -502,6 +502,8 @@ async function runInterruptible(
 ): Promise<boolean> {
   const controller = new AbortController();
   let exitCode: number | undefined;
+  let outputError: Error | undefined;
+  let settled = false;
   const interrupt = (code: number) => {
     exitCode ??= code;
     controller.abort(new Error("Interrupted."));
@@ -510,12 +512,36 @@ async function runInterruptible(
   const onTerm = () => interrupt(SIGNAL_EXIT_CODES.SIGTERM);
   // A reader such as `head` closing the pipe is not an error.
   const onStdoutError = (error: NodeJS.ErrnoException) => {
-    if (error.code !== "EPIPE") throw error;
-    interrupt(0);
+    if (error.code === "EPIPE") {
+      interrupt(0);
+      return;
+    }
+    // Later writes fail the same way; one report is enough.
+    if (outputError) return;
+    // Throwing from this listener would skip the cleanup of the run.
+    const failure = new Error(`Could not write output: ${error.message}`);
+    if (settled) {
+      console.error(`Error: ${failure.message}`);
+      process.exitCode = 1;
+      return;
+    }
+    outputError ??= failure;
+    controller.abort(failure);
+  };
+  // Pending promises do not keep the process alive, so a request that can no
+  // longer settle would otherwise exit with status 0 and no output.
+  const onBeforeExit = () => {
+    if (exitCode !== undefined) {
+      process.exitCode = exitCode;
+      return;
+    }
+    console.error("Error: The request ended without a response.");
+    process.exitCode = 1;
   };
   process.once("SIGINT", onInt);
   process.once("SIGTERM", onTerm);
   process.stdout.on("error", onStdoutError);
+  process.once("beforeExit", onBeforeExit);
   try {
     await run(controller.signal);
   } catch (error) {
@@ -523,8 +549,11 @@ async function runInterruptible(
   } finally {
     process.off("SIGINT", onInt);
     process.off("SIGTERM", onTerm);
+    process.off("beforeExit", onBeforeExit);
+    settled = true;
     // The stdout listener stays: a broken pipe can be reported after the run.
   }
+  if (outputError) throw outputError;
   if (exitCode === undefined) return true;
   process.exitCode = exitCode;
   return false;
@@ -632,11 +661,12 @@ async function runAction(
       opts.diff ||
       opts.chain ||
       opts.json ||
+      opts.raw ||
       opts.format ||
       opts.markdown
     ) {
       console.error(
-        "Error: --schema is for single prompts and cannot be combined with --chat, --diff, --chain, --json, --format, or --markdown.",
+        "Error: --schema is for single prompts and cannot be combined with --chat, --diff, --chain, --json, --raw, --format, or --markdown.",
       );
       process.exit(1);
     }
@@ -821,22 +851,22 @@ async function runAction(
     markdown,
   } = resolved;
 
-  // Validate chain config file exists before resolving model (which checks API keys)
+  let chainSteps: ChainStep[] | undefined;
   if (opts.chain) {
-    const chainFile = Bun.file(opts.chain);
-    if (!(await chainFile.exists())) {
-      console.error(`Error: Chain config not found: ${opts.chain}`);
-      process.exit(1);
+    try {
+      chainSteps = await loadChainConfig(opts.chain);
+    } catch (err: unknown) {
+      fail(formatError(err));
     }
   }
 
-  let model: ReturnType<typeof resolveModel>;
-  try {
-    model = resolveModel(modelString, config.customProviders);
-  } catch (err: unknown) {
-    console.error(`Error: ${formatError(err, modelString)}`);
-    process.exit(1);
-  }
+  const resolveMainModel = () => {
+    try {
+      return resolveModel(modelString, config.customProviders);
+    } catch (err: unknown) {
+      return fail(formatError(err, modelString));
+    }
+  };
 
   if (opts.verbose) {
     const rawModel = opts.model ?? config.model ?? APP.defaultModel;
@@ -856,6 +886,46 @@ async function runAction(
       }),
     );
   }
+
+  // If --chain is set, execute chain mode (non-streaming, sequential LLM calls)
+  if (chainSteps) {
+    const steps = chainSteps;
+    // The default model needs credentials only when a step relies on it.
+    const defaultModel = steps.some((step) => !step.model)
+      ? resolveMainModel()
+      : undefined;
+    try {
+      await runInterruptible(async (abortSignal) => {
+        const result = await executeChain({
+          steps,
+          initialInput: prompt,
+          defaultModel,
+          defaultModelString: modelString,
+          config,
+          maxRetries: opts.retries,
+          temperature: opts.temperature,
+          maxOutputTokens: opts.maxOutputTokens,
+          verbose: opts.verbose,
+          showStats: opts.stats,
+          abortSignal,
+        });
+        const text = sanitizeForTerminal(result.text);
+        if (opts.format || opts.json) {
+          const output: JsonOutput = { ...result };
+          process.stdout.write(
+            `${sanitizeForTerminal(formatOutput(output, opts.format ?? "json"))}\n`,
+          );
+        } else {
+          process.stdout.write(markdown ? renderMarkdown(text) : `${text}\n`);
+        }
+      });
+    } catch (err: unknown) {
+      fail(formatError(err));
+    }
+    return;
+  }
+
+  const model = resolveMainModel();
 
   // If --chat is set, enter interactive chat mode instead of one-shot execution
   if (opts.chat) {
@@ -900,41 +970,6 @@ async function runAction(
     return;
   }
 
-  // If --chain is set, execute chain mode (non-streaming, sequential LLM calls)
-  if (opts.chain) {
-    const chainPath = opts.chain;
-    try {
-      const steps = await loadChainConfig(chainPath);
-      await runInterruptible(async (abortSignal) => {
-        const result = await executeChain({
-          steps,
-          initialInput: prompt,
-          defaultModel: model,
-          defaultModelString: modelString,
-          config,
-          maxRetries: opts.retries,
-          temperature: opts.temperature,
-          maxOutputTokens: opts.maxOutputTokens,
-          verbose: opts.verbose,
-          showStats: opts.stats,
-          abortSignal,
-        });
-        const text = sanitizeForTerminal(result.text);
-        if (opts.format || opts.json) {
-          const output: JsonOutput = { ...result };
-          process.stdout.write(
-            `${sanitizeForTerminal(formatOutput(output, opts.format ?? "json"))}\n`,
-          );
-        } else {
-          process.stdout.write(markdown ? renderMarkdown(text) : `${text}\n`);
-        }
-      });
-    } catch (err: unknown) {
-      fail(formatError(err));
-    }
-    return;
-  }
-
   // Load tools from config file if --tools flag is provided
   let staticTools: ToolSet = {};
   try {
@@ -956,15 +991,9 @@ async function runAction(
           try {
             const mcpConfig = await loadMCPConfig(opts.mcp);
             mcpManager = new MCPManager({ verbose: opts.verbose });
-            const discoverySignal = AbortSignal.any([
-              abortSignal,
-              AbortSignal.timeout(15_000),
-            ]);
-            await mcpManager.connect(mcpConfig, discoverySignal);
-            mcpTools = await mcpManager.getTools(
-              selectedNames,
-              discoverySignal,
-            );
+            // Each server has its own time limit, so a slow one can't end the rest.
+            await mcpManager.connect(mcpConfig, abortSignal);
+            mcpTools = await mcpManager.getTools(selectedNames, abortSignal);
           } catch (err) {
             throw new Error(`Could not load MCP config: ${formatError(err)}`);
           }

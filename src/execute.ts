@@ -1,4 +1,5 @@
 import {
+  APICallError,
   generateText,
   type ImagePart,
   type LanguageModel,
@@ -27,7 +28,11 @@ import { renderMarkdown } from "./markdown.ts";
 import { getProviderConfigEnvVar, ProviderIdSchema } from "./provider.ts";
 import { printResponseStats } from "./stats.ts";
 import type { StructuredOutput } from "./structured-output.ts";
-import { createTerminalFilter, sanitizeForTerminal } from "./terminal.ts";
+import {
+  createTerminalFilter,
+  sanitizeForTerminal,
+  TerminalSanitizer,
+} from "./terminal.ts";
 
 /**
  * Zod schema for the structured JSON output emitted with `--json`.
@@ -113,23 +118,26 @@ export function extractSources(sources: AnySource[]): JsonOutput["sources"] {
   }));
 }
 
+/** The parts of a model result, or of a cached one, that can be printed. */
+interface PrintableResult {
+  text: string;
+  usage: JsonOutput["usage"];
+  finishReason: string;
+  sources?: AnySource[];
+  reasoningText?: string | undefined | null;
+  toolCalls?: JsonOutput["toolCalls"];
+  providerMetadata?: Record<string, unknown> | undefined;
+  response?: {
+    id?: string;
+    modelId?: string;
+    headers?: Record<string, string>;
+    body?: unknown;
+  };
+}
+
 /** Build a full JsonOutput from a generateText result. */
 export function buildJsonOutput(
-  result: {
-    text: string;
-    usage: JsonOutput["usage"];
-    finishReason: string;
-    sources?: AnySource[];
-    reasoningText?: string | undefined | null;
-    toolCalls?: JsonOutput["toolCalls"];
-    providerMetadata?: Record<string, unknown> | undefined;
-    response?: {
-      id?: string;
-      modelId?: string;
-      headers?: Record<string, string>;
-      body?: unknown;
-    };
-  },
+  result: PrintableResult,
   opts: {
     modelString: string;
     text?: string;
@@ -262,19 +270,91 @@ function writeMarkdown(text: string): void {
   process.stdout.write(renderMarkdown(sanitizeForTerminal(text)));
 }
 
-/** Add a completed turn to the session, unless the reply was empty. */
-async function saveTurn(
-  session: NonNullable<ExecutePromptParams["session"]>,
-  text: string,
-): Promise<void> {
-  if (!text.trim()) {
-    console.error(
-      "Warning: The model returned an empty response. This turn was not saved.",
-    );
+/** Print a complete response in the requested output mode. */
+function printResponse(
+  result: PrintableResult,
+  {
+    text,
+    modelString,
+    json,
+    raw,
+    format,
+    markdown,
+  }: Pick<
+    ExecutePromptParams,
+    "modelString" | "json" | "raw" | "format" | "markdown"
+  > & { text: string },
+): void {
+  if (format) {
+    const output = buildJsonOutput(result, { modelString, text });
+    writeOutput(`${formatOutput(output, format)}\n`);
+  } else if (json || raw) {
+    const output = buildJsonOutput(result, { modelString, text, raw });
+    writeOutput(`${JSON.stringify(output, null, 2)}\n`);
+  } else {
+    const fullText = text + formatSourcesText(result.sources ?? []);
+    if (markdown) writeMarkdown(fullText);
+    else writeOutput(`${fullText}\n`);
+  }
+}
+
+/** Collect tool calls and sources from every step, listing each URL once. */
+function collectSteps(
+  steps: { toolCalls: { toolName: string }[]; sources: AnySource[] }[],
+): Pick<PrintableResult, "toolCalls" | "sources"> {
+  const urls = new Set<unknown>();
+  return {
+    toolCalls: steps.flatMap(
+      (step) => step.toolCalls as NonNullable<JsonOutput["toolCalls"]>,
+    ),
+    sources: steps
+      .flatMap((step) => step.sources)
+      .filter((source) => {
+        if (source.sourceType !== "url") return true;
+        if (urls.has(source.url)) return false;
+        urls.add(source.url);
+        return true;
+      }),
+  };
+}
+
+/** Add a completed turn to the session, or warn when the reply was blank. */
+async function finishTurn({
+  session,
+  text,
+  modelText,
+  toolCalls,
+  jsonShown,
+}: {
+  session: ExecutePromptParams["session"];
+  text: string;
+  /** The text before any plugin changed it. */
+  modelText: string;
+  toolCalls: { toolName: string }[];
+  /** Whether the output already shows an empty text and any tool calls. */
+  jsonShown: boolean;
+}): Promise<void> {
+  if (text.trim()) {
+    if (!session) return;
+    session.messages.push({ role: "assistant", content: text });
+    await session.saveHistory(session.name, session.messages);
     return;
   }
-  session.messages.push({ role: "assistant", content: text });
-  await session.saveHistory(session.name, session.messages);
+  // A plugin may blank the text on purpose; that only matters to a session.
+  if (!session && (jsonShown || modelText.trim())) return;
+  const names = new Set(
+    toolCalls.map(({ toolName }) =>
+      new TerminalSanitizer().write(toolName).replace(/\s+/g, " "),
+    ),
+  );
+  const warning = names.size
+    ? `The model returned only tool calls (${[...names].join(", ")}).${jsonShown ? "" : " Use --json to see them."}`
+    : modelText.trim()
+      ? "A plugin returned an empty response."
+      : "The model returned an empty response.";
+  console.error(
+    `Warning: ${warning}${session ? " This turn was not saved." : ""}`,
+  );
 }
 
 /** Total cost of the given usage, or undefined when the price is unknown. */
@@ -330,28 +410,13 @@ export async function executePrompt(
       const cachedText = afterResponseTransform
         ? await afterResponseTransform(cached.text, cached.usage)
         : cached.text;
-      if (format) {
-        const outputData: JsonOutput = {
-          text: cachedText,
-          model: cached.model,
-          usage: cached.usage,
-          finishReason: cached.finishReason,
-        };
-        const output = formatOutput(outputData, format);
-        writeOutput(`${output}\n`);
-      } else if (json) {
-        const output: JsonOutput = {
-          text: cachedText,
-          model: cached.model,
-          usage: cached.usage,
-          finishReason: cached.finishReason,
-        };
-        writeOutput(`${JSON.stringify(output, null, 2)}\n`);
-      } else if (markdown) {
-        writeMarkdown(cachedText);
-      } else {
-        writeOutput(`${cachedText}\n`);
-      }
+      printResponse(cached, {
+        text: cachedText,
+        modelString: cached.model,
+        json,
+        format,
+        markdown,
+      });
       if (showStats) console.error("Stats: cache hit");
       if (showCost) console.error("\n💰 Cost: $0.0000 (cache hit)");
       return;
@@ -366,6 +431,8 @@ export async function executePrompt(
     temperature,
     maxOutputTokens,
     abortSignal,
+    // Session history carries its system prompt as a message.
+    allowSystemInMessages: true,
     ...(structuredOutput ? { output: structuredOutput.output } : {}),
     ...(tools
       ? { tools: tools as Parameters<typeof generateText>[0]["tools"] }
@@ -387,6 +454,7 @@ export async function executePrompt(
   if (agent || structuredOutput || json || raw || format || !stream) {
     const startedAt = performance.now();
     let overBudget = false;
+    let warnedNoUsage = false;
     const budgetReached: StopCondition<ToolSet> = ({ steps }) => {
       if (budget === undefined) return false;
       const usage = steps.reduce(
@@ -403,9 +471,20 @@ export async function executePrompt(
       ? await new ToolLoopAgent({
           ...baseOptions,
           instructions: system,
-          allowSystemInMessages: true,
           tools: agent.tools,
           stopWhen: [stepCountIs(agent.steps), budgetReached],
+          onStepFinish: ({ usage }) => {
+            if (budget === undefined || warnedNoUsage) return;
+            if (
+              usage.inputTokens !== undefined &&
+              usage.outputTokens !== undefined
+            )
+              return;
+            warnedNoUsage = true;
+            console.error(
+              "Warning: The provider did not report token usage, so the budget cannot be enforced.",
+            );
+          },
           timeout:
             typeof generation?.timeout === "number"
               ? generation.timeout
@@ -416,20 +495,28 @@ export async function executePrompt(
             : { prompt: prompt ?? "", abortSignal },
         )
       : await generateText(callOptions);
-    if (agent && result.finishReason === "tool-calls") {
-      if (overBudget) {
-        checkBudget({ usage: result.totalUsage, modelString, budget });
-        throw new Error(
-          "Agent stopped before producing a final answer because it reached the budget.",
-        );
-      }
+    const elapsedMs = performance.now() - startedAt;
+    const usage = agent ? result.totalUsage : result.usage;
+    const printUsage = () => {
+      if (showStats) printResponseStats({ usage, elapsedMs });
+      displayCostIfEnabled({ usage, modelString, showCost });
+      checkBudget({ usage, modelString, budget });
+    };
+    checkCompletion(result);
+    // Some providers report "stop" along with tool calls. The loop only ends
+    // on a step with local tool calls when it reached a limit.
+    if (
+      agent &&
+      (result.finishReason === "tool-calls" ||
+        result.toolCalls.some((call) => !call.providerExecuted))
+    ) {
+      printUsage();
       throw new Error(
-        "Agent stopped before producing a final answer. Check the configured tools and step limit.",
+        overBudget
+          ? "Agent stopped before producing a final answer because it reached the budget."
+          : "Agent stopped before producing a final answer. Check the configured tools and step limit.",
       );
     }
-    checkCompletion(result);
-    const usage = agent ? result.totalUsage : result.usage;
-    const elapsedMs = performance.now() - startedAt;
 
     // Apply afterResponse plugin transform if provided
     const responseText = afterResponseTransform
@@ -445,6 +532,9 @@ export async function executePrompt(
           usage: result.usage,
           finishReason: result.finishReason,
           model: modelString,
+          sources: result.sources,
+          reasoningText: result.reasoningText,
+          providerMetadata: result.providerMetadata,
         });
       } catch {
         // Cache write failure is not critical; the model response still succeeded
@@ -453,34 +543,32 @@ export async function executePrompt(
 
     if (structuredJson !== undefined) {
       writeOutput(`${structuredJson}\n`);
-    } else if (format) {
-      const outputData = buildJsonOutput(result, {
-        usage,
-        modelString,
-        text: responseText,
-      });
-      const output = formatOutput(outputData, format);
-      writeOutput(`${output}\n`);
-    } else if (json || raw) {
-      const output = buildJsonOutput(result, {
-        usage,
-        modelString,
-        text: responseText,
-        raw,
-      });
-      writeOutput(`${JSON.stringify(output, null, 2)}\n`);
     } else {
-      const sourcesText = formatSourcesText(result.sources ?? []);
-      if (markdown) writeMarkdown(responseText + sourcesText);
-      else writeOutput(`${responseText}${sourcesText}\n`);
+      printResponse(
+        {
+          text: result.text,
+          usage,
+          finishReason: result.finishReason,
+          reasoningText: result.reasoningText,
+          providerMetadata: result.providerMetadata,
+          response: result.response,
+          ...collectSteps(agent ? result.steps : [result]),
+        },
+        { text: responseText, modelString, json, raw, format, markdown },
+      );
     }
 
     // Saved after printing, so a failed save never hides a paid answer.
-    if (session) await saveTurn(session, responseText);
-
-    if (showStats) printResponseStats({ usage, elapsedMs });
-    displayCostIfEnabled({ usage, modelString, showCost });
-    checkBudget({ usage, modelString, budget });
+    await finishTurn({
+      session,
+      text: responseText,
+      modelText: result.text,
+      toolCalls: result.toolCalls,
+      jsonShown:
+        structuredJson !== undefined ||
+        (format ? format === "json" : json || raw),
+    });
+    printUsage();
   } else {
     const startedAt = performance.now();
     let firstTextMs: number | undefined;
@@ -501,20 +589,48 @@ export async function executePrompt(
     const shouldBuffer = afterResponseTransform !== undefined;
     const filter = createTerminalFilter();
     let fullResponse = "";
-    for await (const chunk of result.textStream) {
-      if (showStats && chunk) firstTextMs ??= performance.now() - startedAt;
-      if (!shouldBuffer && !markdown) process.stdout.write(filter(chunk));
-      fullResponse += chunk;
-    }
-    const elapsedMs = performance.now() - startedAt;
-    // An aborted stream ends normally, so check the signal explicitly.
-    abortSignal?.throwIfAborted();
-    if (capturedApiError) throw capturedApiError;
-
-    const finishReason = await result.finishReason;
-    const rawFinishReason = await result.rawFinishReason;
-    const sourcesText = formatSourcesText((await result.sources) ?? []);
-    const usage = await result.usage;
+    const readStream = async () => {
+      for await (const chunk of result.textStream) {
+        if (showStats && chunk) firstTextMs ??= performance.now() - startedAt;
+        if (!shouldBuffer && !markdown) process.stdout.write(filter(chunk));
+        fullResponse += chunk;
+      }
+      const elapsedMs = performance.now() - startedAt;
+      // An aborted stream ends normally, so check the signal explicitly.
+      abortSignal?.throwIfAborted();
+      if (capturedApiError) throw capturedApiError;
+      // After a timeout the stream also ends normally, and these reject.
+      return {
+        elapsedMs,
+        finishReason: await result.finishReason,
+        rawFinishReason: await result.rawFinishReason,
+        sources: await result.sources,
+        toolCalls: await result.toolCalls,
+        usage: await result.usage,
+      };
+    };
+    const {
+      elapsedMs,
+      finishReason,
+      rawFinishReason,
+      sources,
+      toolCalls,
+      usage,
+    } = await readStream().catch((error: unknown) => {
+      if (fullResponse.trim()) {
+        if (shouldBuffer) {
+          console.error(
+            "Warning: A partial response was discarded because afterResponse plugins need the complete text.",
+          );
+        } else if (markdown) {
+          writeMarkdown(fullResponse);
+        } else if (!fullResponse.endsWith("\n")) {
+          process.stdout.write("\n");
+        }
+      }
+      throw error;
+    });
+    const sourcesText = formatSourcesText(sources ?? []);
     const responseText = afterResponseTransform
       ? await afterResponseTransform(fullResponse, usage)
       : fullResponse;
@@ -529,11 +645,54 @@ export async function executePrompt(
 
     // Checked after printing: partial text is shown but never saved.
     checkCompletion({ finishReason, rawFinishReason, streamed: true });
-    if (session) await saveTurn(session, responseText);
+    await finishTurn({
+      session,
+      text: responseText,
+      modelText: fullResponse,
+      toolCalls,
+      jsonShown: false,
+    });
 
     if (showStats) printResponseStats({ usage, elapsedMs, firstTextMs });
     displayCostIfEnabled({ usage, modelString, showCost });
     checkBudget({ usage, modelString, budget });
+  }
+}
+
+/** First line of a message, shortened because some quote a whole response. */
+function firstLine(message: string): string {
+  const line = message.trim().split("\n")[0] ?? "";
+  return line.length > 300 ? `${line.slice(0, 300)}…` : line;
+}
+
+/** Reduce URLs to their origin; paths and query strings can hold keys. */
+function redactUrls(message: string): string {
+  return message.replace(/\bhttps?:\/\/[^\s"'<>]+/gi, (url) =>
+    URL.canParse(url) ? new URL(url).origin : "[url]",
+  );
+}
+
+/** Drop query strings, which can hold keys, but keep links readable. */
+function redactQueries(message: string): string {
+  return message.replace(/(\bhttps?:\/\/[^\s"'<>?]+)\?[^\s"'<>]*/gi, "$1");
+}
+
+/** Describe a thrown value that is not an Error, such as a stream error part. */
+function formatNonError(err: unknown): string {
+  if (typeof err !== "object" || err === null) return String(err);
+  const { message, error } = err as { message?: unknown; error?: unknown };
+  const nested =
+    typeof error === "object" && error !== null && "message" in error
+      ? error.message
+      : error;
+  for (const candidate of [message, nested]) {
+    if (typeof candidate === "string" && candidate.trim())
+      return firstLine(candidate);
+  }
+  try {
+    return firstLine(JSON.stringify(err));
+  } catch {
+    return `Unknown error with fields: ${Object.keys(err).join(", ")}`;
   }
 }
 
@@ -546,29 +705,36 @@ export async function executePrompt(
  */
 export function formatError(err: unknown, modelString?: string): string {
   if (RetryError.isInstance(err)) err = err.lastError;
-  if (err instanceof Error && "statusCode" in err) {
-    const statusCode = (err as Error & { statusCode: number }).statusCode;
-    // Determine the provider name for the error message
-    let providerEnvHint = "";
-    if (modelString) {
-      const { provider } = parseModelString(modelString);
-      const parsed = ProviderIdSchema.safeParse(provider);
-      if (parsed.success) {
-        const keyVar = getProviderConfigEnvVar(parsed.data);
-        if (keyVar) providerEnvHint = ` Check your ${keyVar}.`;
-      }
-    }
-    if (statusCode === 401) {
-      return `Invalid API key.${providerEnvHint}`;
-    }
-    if (statusCode === 429) {
-      return "Rate limited. Please wait and try again.";
-    }
-    // For other HTTP errors, extract just the first line of the message
-    const brief = err.message.split("\n")[0] ?? err.message;
-    return `API returned ${statusCode}: ${brief}`;
+  if (!(err instanceof Error)) return formatNonError(err);
+  const statusCode = "statusCode" in err ? err.statusCode : undefined;
+  if (typeof statusCode !== "number") {
+    if (!APICallError.isInstance(err)) return err.message;
+    const origin = URL.canParse(err.url) ? new URL(err.url).origin : undefined;
+    const brief = firstLine(redactUrls(err.message));
+    return origin ? `${brief} (${origin})` : brief;
   }
-  return err instanceof Error ? err.message : String(err);
+  const brief = firstLine(redactQueries(err.message));
+  if (statusCode < 400) {
+    const cause =
+      err.cause instanceof Error
+        ? firstLine(redactUrls(err.cause.message))
+        : "";
+    return `The connection dropped or the response was invalid (HTTP ${statusCode}): ${brief}${cause && cause !== brief ? `: ${cause}` : ""}`;
+  }
+  if (statusCode === 401) {
+    if (!modelString) return "Invalid API key.";
+    const { provider } = parseModelString(modelString);
+    const parsed = ProviderIdSchema.safeParse(provider);
+    if (!parsed.success)
+      return `Invalid API key. Check the key for provider "${provider}".`;
+    const keyVar = getProviderConfigEnvVar(parsed.data);
+    return `Invalid API key.${keyVar ? ` Check your ${keyVar}.` : ""}`;
+  }
+  if (statusCode === 429) {
+    const hint = "Rate limited. Please wait and try again.";
+    return brief ? `${hint} Provider message: ${brief}` : hint;
+  }
+  return `API returned ${statusCode}: ${brief}`;
 }
 
 export interface DisplayCostOptions {

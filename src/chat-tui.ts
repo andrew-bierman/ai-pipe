@@ -108,6 +108,7 @@ export function createChatTui({
 
   let pending: ((text: string | undefined) => void) | undefined;
   let closed = false;
+  let asking = false;
   const close = () => {
     if (closed) return;
     closed = true;
@@ -133,7 +134,8 @@ export function createChatTui({
     }
   });
   editor.onSubmit = (text) => {
-    if (!text) return;
+    // Enter alone accepts the default answer to a question.
+    if (!text && !asking) return;
     editor.disableSubmit = true;
     const submit = pending;
     pending = undefined;
@@ -154,6 +156,7 @@ export function createChatTui({
   return {
     read(prompt = "") {
       status.setText(dim(prompt));
+      asking = prompt !== "";
       editor.disableSubmit = false;
       tui.requestRender();
       if (closed) return Promise.resolve(undefined);
