@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -286,6 +286,166 @@ describe("PluginManager.loadPlugins", () => {
     await expect(
       manager.loadPlugins("/nonexistent/plugins.json"),
     ).rejects.toThrow("Plugin config not found");
+  });
+});
+
+describe("PluginManager.loadPlugins with files", () => {
+  async function load(files: Record<string, string>) {
+    const root = await mkdtemp(join(tmpdir(), "ai-pipe-plugin-load-"));
+    const configPath = join(root, "plugins.json");
+    const manager = new PluginManager();
+    try {
+      for (const [name, content] of Object.entries(files)) {
+        await Bun.write(join(root, name), content);
+      }
+      const error = await manager.loadPlugins(configPath).then(
+        () => undefined,
+        (err: Error) => err,
+      );
+      return { manager, configPath, error };
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+  const CONFIG = '[{ "path": "./plugin.ts" }]';
+
+  test("calls init on enabled plugins only", async () => {
+    const plugin = (name: string) =>
+      `let ready = "no"; export default { name: "${name}", init: async () => { ready = "yes"; }, beforeRequest: ({ prompt }) => prompt + " ${name}:" + ready };`;
+    const { manager, error } = await load({
+      "plugins.json":
+        '[{ "path": "./on.ts" }, { "path": "./off.ts", "enabled": false }]',
+      "on.ts": plugin("on"),
+      "off.ts": plugin("off"),
+    });
+    expect(error).toBeUndefined();
+    expect(await manager.beforeRequest({ prompt: "hi", model: "m" })).toBe(
+      "hi on:yes",
+    );
+  });
+
+  test("names the plugin when init throws", async () => {
+    const { manager, error } = await load({
+      "plugins.json": CONFIG,
+      "plugin.ts":
+        'export default { name: "db", init() { throw new Error("no socket"); } };',
+    });
+    expect(error?.message).toBe('Plugin "db" failed in init: no socket');
+    expect(error?.cause).toEqual(new Error("no socket"));
+    expect(manager.getLoadedPlugins()).toEqual([]);
+  });
+
+  test("rejects a hook that is not a function", async () => {
+    const { error } = await load({
+      "plugins.json": CONFIG,
+      "plugin.ts": 'export default { name: "db", beforeRequest: "x" };',
+    });
+    expect(error?.message).toBe(
+      'Plugin "db" beforeRequest must be a function.',
+    );
+  });
+
+  test.each([
+    ["invalid JSON", "{ nope", "Invalid JSON in plugin config"],
+    ["a missing path", '[{ "enabled": true }]', "Invalid plugin config"],
+    ["a non-array", "{}", "Invalid plugin config"],
+  ])("reports %s on one line with the path", async (_label, config, prefix) => {
+    const { configPath, error } = await load({ "plugins.json": config });
+    expect(error?.message).toStartWith(`${prefix} ${configPath}: `);
+    expect(error?.message).not.toContain("\n");
+  });
+});
+
+describe("PluginManager hook results and failures", () => {
+  const request = { prompt: "hello", model: "m" };
+  const response = { text: "hello", model: "m" };
+
+  test("a hook that returns nothing keeps the previous value", async () => {
+    const manager = new PluginManager();
+    manager.addPlugin({
+      name: "upper",
+      beforeRequest: ({ prompt }) => prompt.toUpperCase(),
+      afterResponse: ({ text }) => text.toUpperCase(),
+    });
+    manager.addPlugin({
+      name: "log",
+      beforeRequest: () => {},
+      afterResponse: async () => {},
+    });
+    manager.addPlugin({
+      name: "null",
+      beforeRequest: () => null,
+      afterResponse: () => null,
+    });
+    expect(await manager.beforeRequest(request)).toBe("HELLO");
+    expect(await manager.afterResponse(response)).toBe("HELLO");
+  });
+
+  test("an empty string is still a valid result", async () => {
+    const manager = new PluginManager();
+    manager.addPlugin({ name: "mute", afterResponse: () => "" });
+    expect(await manager.afterResponse(response)).toBe("");
+  });
+
+  test("any other result names the plugin and hook", async () => {
+    const manager = new PluginManager();
+    manager.addPlugin({
+      name: "bad",
+      beforeRequest: () => 42,
+      afterResponse: () => ({}),
+    } as unknown as Plugin);
+    await expect(manager.beforeRequest(request)).rejects.toThrow(
+      'Plugin "bad" beforeRequest must return a string or nothing, not number.',
+    );
+    await expect(manager.afterResponse(response)).rejects.toThrow(
+      'Plugin "bad" afterResponse must return a string or nothing, not object.',
+    );
+  });
+
+  test("a throwing hook names the plugin and keeps the cause", async () => {
+    const cause = new Error("boom");
+    const fail = () => {
+      throw cause;
+    };
+    const manager = new PluginManager();
+    manager.addPlugin({
+      name: "bad",
+      beforeRequest: fail,
+      afterResponse: fail,
+    });
+    for (const [hook, run] of [
+      ["beforeRequest", () => manager.beforeRequest(request)],
+      ["afterResponse", () => manager.afterResponse(response)],
+    ] as const) {
+      const error: Error = await run().then(
+        () => expect.unreachable(),
+        (err) => err,
+      );
+      expect(error.message).toBe(`Plugin "bad" failed in ${hook}: boom`);
+      expect(error.cause).toBe(cause);
+    }
+  });
+
+  test("a throwing cleanup warns and later plugins still clean up", async () => {
+    const warn = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const manager = new PluginManager();
+      const cleanup = mock(() => {});
+      manager.addPlugin({
+        name: "bad",
+        cleanup: async () => {
+          throw new Error("boom");
+        },
+      });
+      manager.addPlugin({ name: "good", cleanup });
+      await manager.cleanup();
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls).toEqual([
+        ['Warning: Plugin "bad" failed in cleanup: boom'],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

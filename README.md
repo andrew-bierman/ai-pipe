@@ -221,7 +221,7 @@ How `--budget` acts depends on the mode:
 
 - **Agent loops** stop before the next model call once estimated spending passes the budget.
 - **Single prompts** make one call, so ai-pipe can only warn on stderr after it finishes.
-- **Chat** asks whether to continue once the session total passes the budget.
+- **Chat** asks whether to continue once the session total passes the budget. With piped input, it stops with status 1 if prompts remain.
 
 ai-pipe rejects `--budget` for models whose price it does not know.
 
@@ -258,9 +258,26 @@ ai-pipe --agent --mcp ./mcp.json --agent-tools docs__search \
   --agent-steps 5 "Find the documented upload limit"
 ```
 
-Tool names take the form `server__tool`, using the server key from the MCP configuration. The allowlist authorizes those tools to execute without further prompts, so use trusted server configs and grant only the tools needed for the task. MCP startup and discovery have a separate 15-second deadline. The generation defaults are five steps and 60 seconds. Change the call limit with `--agent-steps` (2–20) and the timeout with `generation.timeout` in config.
+Tool names take the form `server__tool`, using the server key from the MCP configuration. The allowlist authorizes those tools to execute without further prompts, so use trusted server configs and grant only the tools needed for the task. Each MCP server has 15 seconds to connect and list its tools. A server that fails is skipped with a warning, and the run stops only if an allowed tool is missing. The generation defaults are five steps and 60 seconds. Change the call limit with `--agent-steps` (2–20) and the timeout with `generation.timeout` in config.
 
-Agent mode buffers the final answer for stdout and bypasses the response cache. It supports JSON output and includes token usage across steps. Use `--chain` for fixed sequences of prompts.
+The MCP config lists servers by name. Use `command` for a local server, or `url` for a remote one:
+
+```json
+{
+  "servers": {
+    "docs": { "command": "bun", "args": ["./docs-server.ts"], "cwd": "/srv/docs", "env": { "LOG_LEVEL": "warn" } },
+    "search": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer your-token" }
+    }
+  }
+}
+```
+
+For a `url`, set `type` to `http` (streamable HTTP) or `sse`, which is the default. `mcpServers` also works as the top-level key. Servers with `"disabled": true` are skipped, and other unknown keys are ignored with a warning.
+
+Agent mode buffers the final answer for stdout and bypasses the response cache. It supports JSON output and includes token usage, tool calls, and sources across steps. Use `--chain` for fixed sequences of prompts.
 
 ### Response stats
 
@@ -273,7 +290,7 @@ ai-pipe --chat --stats
 
 ### Schema-validated JSON
 
-Pass an object-shaped JSON Schema (draft 7) to get just the validated JSON object on stdout.
+Pass an object-shaped JSON Schema (draft 7, 2019-09, or 2020-12) to get just the validated JSON object on stdout.
 
 ```bash
 ai-pipe --schema invoice.schema.json "Extract the invoice number and total" < invoice.txt
@@ -520,7 +537,9 @@ ai-pipe --plugins ./my-plugins.json "hello"
 ai-pipe -P ./my-plugins.json "hello"
 ```
 
-Plugins run in the order they appear in the config file. The `beforeRequest` hook chains (each plugin receives the previous plugin's output), and likewise for `afterResponse`. When any plugin defines `afterResponse`, streaming responses are buffered so the hook transforms the complete response before output; cached responses also pass through `afterResponse` before being printed.
+Plugins run in the order they appear in the config file. The `beforeRequest` hook chains (each plugin receives the previous plugin's output), and likewise for `afterResponse`. When any plugin defines `afterResponse`, streaming responses are buffered so the hook transforms the complete response before output; cached responses also pass through `afterResponse` before being printed. If a streamed response fails partway, the buffered text is discarded with a notice.
+
+A hook that returns nothing leaves the text unchanged. An error in a `cleanup` hook prints a warning and does not change the exit status.
 
 ## 📊 JSON Output
 
@@ -626,6 +645,8 @@ ai-pipe --chain chain.json --markdown "Hello world"
 ```
 
 `--json` reports token usage summed across all steps.
+
+Unknown keys in a step are errors. The chain stops with status 1 if a step other than the last returns no text. The default model needs credentials only when a step leaves out `model`.
 
 > **Note:** Chain mode is always non-streaming. Each step needs the full output before the next step can begin.
 

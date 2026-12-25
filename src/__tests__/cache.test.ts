@@ -246,6 +246,26 @@ describe("setCachedResponse + getCachedResponse roundtrip", () => {
     expect(cached?.model).toBe("openai/gpt-4o");
     expect(cached?.timestamp).toBeGreaterThan(0);
   });
+
+  test("keeps sources, reasoning and provider metadata", async () => {
+    const details = {
+      sources: [
+        { type: "source" as const, sourceType: "url", url: "https://e.com" },
+      ],
+      reasoningText: "because",
+      providerMetadata: { mock: { id: "m1" } },
+    };
+    await setCachedResponse(`${testKey}-details`, {
+      text: "answer",
+      usage: {},
+      finishReason: "stop",
+      model: "openai/gpt-4o",
+      ...details,
+    });
+    expect(await getCachedResponse(`${testKey}-details`)).toMatchObject(
+      details,
+    );
+  });
 });
 
 // ── TTL expiration ───────────────────────────────────────────────────

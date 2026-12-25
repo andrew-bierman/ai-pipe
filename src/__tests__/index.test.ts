@@ -470,10 +470,18 @@ describe("session sanitization", () => {
   const _uid = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
   test("sanitizeSessionName replaces invalid chars with underscore", () => {
-    expect(sanitizeSessionName("my session")).toBe("my_session");
-    expect(sanitizeSessionName("path/to/dir")).toBe("path_to_dir");
-    expect(sanitizeSessionName("file.name.js")).toBe("file_name_js");
-    expect(sanitizeSessionName("session@123")).toBe("session_123");
+    expect(sanitizeSessionName("my session")).toMatch(
+      /^my_session-[0-9a-f]{12}$/,
+    );
+    expect(sanitizeSessionName("path/to/dir")).toMatch(
+      /^path_to_dir-[0-9a-f]{12}$/,
+    );
+    expect(sanitizeSessionName("file.name.js")).toMatch(
+      /^file_name_js-[0-9a-f]{12}$/,
+    );
+    expect(sanitizeSessionName("session@123")).toMatch(
+      /^session_123-[0-9a-f]{12}$/,
+    );
   });
 
   test("sanitizeSessionName preserves valid characters", () => {
@@ -1010,23 +1018,29 @@ describe("JsonOutputSchema additional", () => {
 
 describe("session sanitization additional", () => {
   test("sanitizeSessionName handles path traversal (../..)", () => {
-    expect(sanitizeSessionName("../../etc/passwd")).toBe("______etc_passwd");
+    expect(sanitizeSessionName("../../etc/passwd")).toMatch(
+      /^______etc_passwd-[0-9a-f]{12}$/,
+    );
   });
 
   test("sanitizeSessionName handles double dots", () => {
-    expect(sanitizeSessionName("..")).toBe("__");
+    expect(sanitizeSessionName("..")).toMatch(/^__-[0-9a-f]{12}$/);
   });
 
   test("sanitizeSessionName handles single dot", () => {
-    expect(sanitizeSessionName(".")).toBe("_");
+    expect(sanitizeSessionName(".")).toMatch(/^_-[0-9a-f]{12}$/);
   });
 
   test("sanitizeSessionName handles null bytes", () => {
-    expect(sanitizeSessionName("test\0name")).toBe("test_name");
+    expect(sanitizeSessionName("test\0name")).toMatch(
+      /^test_name-[0-9a-f]{12}$/,
+    );
   });
 
   test("sanitizeSessionName handles tab and newline", () => {
-    expect(sanitizeSessionName("test\tname\n")).toBe("test_name_");
+    expect(sanitizeSessionName("test\tname\n")).toMatch(
+      /^test_name_-[0-9a-f]{12}$/,
+    );
   });
 });
 

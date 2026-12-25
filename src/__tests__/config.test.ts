@@ -36,6 +36,14 @@ describe("ConfigSchema", () => {
     expect(ConfigSchema.parse({})).toEqual({});
   });
 
+  test("keeps a custom provider's includeUsage and rejects a non-boolean", () => {
+    const withUsage = <T>(includeUsage: T) => ({
+      customProviders: { edge: { baseURL: "http://x/v1", includeUsage } },
+    });
+    expect(ConfigSchema.parse(withUsage(false))).toEqual(withUsage(false));
+    expect(ConfigSchema.safeParse(withUsage("no")).success).toBe(false);
+  });
+
   test("accepts full valid config", () => {
     const result = ConfigSchema.parse({
       model: "anthropic/claude-sonnet-4-5",

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loadStructuredOutput } from "../structured-output.ts";
 
 const CLI = join(import.meta.dir, "..", "index.ts");
 const SCHEMA = {
@@ -10,6 +11,17 @@ const SCHEMA = {
   required: ["count"],
   additionalProperties: false,
 };
+
+async function load(schema: object) {
+  const dir = await mkdtemp(join(tmpdir(), "ai-pipe-schema-"));
+  try {
+    const path = join(dir, "schema.json");
+    await Bun.write(path, JSON.stringify(schema));
+    return await loadStructuredOutput(path);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
 
 async function runStructured(schema: object, answer: string) {
   const testHome = await mkdtemp(join(tmpdir(), "ai-pipe-structured-"));
@@ -63,7 +75,7 @@ async function runStructured(schema: object, answer: string) {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
-        signal: AbortSignal.timeout(4_000),
+        signal: AbortSignal.timeout(15_000),
       },
     );
     const [stdout, stderr, exitCode] = await Promise.all([
@@ -86,7 +98,7 @@ test("--schema writes the validated object as compact JSON on stdout", async () 
   expect(exitCode).toBe(0);
   expect(stdout).toBe('{"count":2}\n');
   expect(requests).toHaveLength(1);
-});
+}, 20_000);
 
 test("--schema rejects a response that violates the schema before writing stdout", async () => {
   const { stdout, stderr, exitCode, requests } = await runStructured(
@@ -97,7 +109,7 @@ test("--schema rejects a response that violates the schema before writing stdout
   expect(stderr).toContain("/count");
   expect(stdout).toBe("");
   expect(requests).toHaveLength(1);
-});
+}, 20_000);
 
 test("--schema rejects an array schema before contacting the endpoint", async () => {
   const { stdout, stderr, exitCode, requests } = await runStructured(
@@ -108,4 +120,55 @@ test("--schema rejects an array schema before contacting the endpoint", async ()
   expect(stderr).toContain('type "object"');
   expect(stdout).toBe("");
   expect(requests).toHaveLength(0);
+}, 20_000);
+
+const PREFIX_ITEMS = {
+  properties: { pair: { prefixItems: [{ type: "string" }] } },
+};
+const ITEMS = { properties: { pair: { items: [{ type: "string" }] } } };
+const DEPENDENT = { ...ITEMS, dependentRequired: { pair: ["other"] } };
+
+// Each keyword set only works in its own dialect.
+test.each([
+  ["https://json-schema.org/draft/2020-12/schema", PREFIX_ITEMS, [1]],
+  ["http://json-schema.org/draft/2020-12/schema#", PREFIX_ITEMS, [1]],
+  ["https://json-schema.org/draft/2019-09/schema", DEPENDENT, ["a"]],
+  ["http://json-schema.org/draft-07/schema#", ITEMS, [1]],
+  ["https://json-schema.org/draft-07/schema", ITEMS, [1]],
+  ["http://json-schema.org/schema#", ITEMS, [1]],
+  ["", ITEMS, [1]],
+])("validates with the dialect %s", async ($schema, keywords, invalid) => {
+  const structured = await load({ $schema, type: "object", ...keywords });
+  expect(structured.serialize('{"pair": ["a"], "other": 1}')).toBe(
+    '{"pair":["a"],"other":1}',
+  );
+  expect(() => structured.serialize(JSON.stringify({ pair: invalid }))).toThrow(
+    "does not match the schema",
+  );
 });
+
+test("rejects an unsupported schema dialect", async () => {
+  await expect(
+    load({ ...SCHEMA, $schema: "http://json-schema.org/draft-04/schema#" }),
+  ).rejects.toThrow(
+    'Unsupported JSON Schema dialect "http://json-schema.org/draft-04/schema#". Use draft-07, 2019-09, or 2020-12.',
+  );
+});
+
+test("--schema accepts a 2020-12 schema with formats without warnings", async () => {
+  const result = await runStructured(
+    {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: { email: { type: "string", format: "email" } },
+      required: ["email"],
+    },
+    '{"email": "a@example.com"}',
+  );
+  expect(result).toMatchObject({
+    stdout: '{"email":"a@example.com"}\n',
+    stderr: "",
+    exitCode: 0,
+  });
+  expect(result.requests).toHaveLength(1);
+}, 20_000);

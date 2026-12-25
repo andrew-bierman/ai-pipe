@@ -39,6 +39,7 @@ export const PRICING: Record<string, ProviderPricing> = {
     default: { inputPrice: 2.5, outputPrice: 10.0 },
   },
   anthropic: {
+    "claude-sonnet-4-6": { inputPrice: 3.0, outputPrice: 15.0 },
     "claude-sonnet-4-5": { inputPrice: 3.0, outputPrice: 15.0 },
     "claude-sonnet-4-20250514": { inputPrice: 3.0, outputPrice: 15.0 },
     "claude-opus-4-20250514": { inputPrice: 15.0, outputPrice: 75.0 },
@@ -157,12 +158,20 @@ export interface UsageInfo {
 }
 
 /**
+ * Suffixes that pin a release of a model: dates (2024-12-17, 20250929, 05-06,
+ * 08-2024, 2411, @20250929), revisions (001, v1:0), and aliases (latest, preview, beta, or 0 as
+ * in claude-sonnet-4-0). Anything else, such as "-pro", "-lite" or "-6", names
+ * a different model with its own price.
+ */
+const RELEASE_SUFFIX =
+  /^(-(latest|preview|beta|0|\d{3,4}|\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{2}|\d{2}-\d{4}|v\d+:\d+)|@\d{8})*$/;
+
+/**
  * Look up pricing for a specific provider and model.
  *
- * Resolution order: exact model ID match, then the longest matching prefix
- * key excluding "default" (case-insensitive, e.g.,
- * "gpt-4o-mini-2024-07-18" matches "gpt-4o-mini" rather than "gpt-4o").
- * Provider "default" entries and zero pricing are never used as fallbacks.
+ * Matches the longest model key (case-insensitive) that the ID equals or
+ * extends with a release suffix, e.g. "gpt-4o-mini-2024-07-18" matches
+ * "gpt-4o-mini". Provider "default" entries are never used.
  *
  * @param provider - Provider ID (e.g., "openai", "anthropic").
  * @param modelId - Model identifier within the provider (e.g., "gpt-4o").
@@ -173,30 +182,20 @@ export function getPricing(
   provider: string,
   modelId: string,
 ): ModelPricing | null {
-  const providerPricing = PRICING[provider];
+  if (!Object.hasOwn(PRICING, provider)) return null;
 
-  if (!providerPricing) {
-    return null;
-  }
-
-  // Try exact model match first
-  if (providerPricing[modelId]) {
-    return providerPricing[modelId];
-  }
-
-  // Try the longest matching prefix key (case-insensitive), excluding "default"
   const normalizedModelId = modelId.toLowerCase();
   let bestMatch: ModelPricing | null = null;
   let bestKeyLength = 0;
-  for (const [key, pricing] of Object.entries(providerPricing)) {
-    const normalizedKey = key.toLowerCase();
-    if (normalizedKey === "default") continue;
+  for (const [key, pricing] of Object.entries(PRICING[provider] ?? {})) {
     if (
-      normalizedModelId.startsWith(normalizedKey) &&
-      normalizedKey.length > bestKeyLength
+      key !== "default" &&
+      key.length > bestKeyLength &&
+      normalizedModelId.startsWith(key.toLowerCase()) &&
+      RELEASE_SUFFIX.test(normalizedModelId.slice(key.length))
     ) {
       bestMatch = pricing;
-      bestKeyLength = normalizedKey.length;
+      bestKeyLength = key.length;
     }
   }
 

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { checkCompletion } from "./completion.ts";
 import { type Config, resolveAlias } from "./config.ts";
 import type { UsageInfo } from "./cost.ts";
+import { formatError } from "./execute.ts";
 import { type RequestOptions, resolveRequestOptions } from "./options.ts";
 import { resolveModel } from "./provider.ts";
 import { printResponseStats } from "./stats.ts";
@@ -14,8 +15,9 @@ import { sanitizeForTerminal } from "./terminal.ts";
  *
  * Each step must have a `prompt` string containing `{{input}}` placeholders.
  * Optionally, a `model` override and `system` prompt can be specified per step.
+ * Unknown keys are rejected, so a misspelled one is not silently ignored.
  */
-export const ChainStepSchema = z.object({
+export const ChainStepSchema = z.strictObject({
   model: z.string().optional(),
   system: z.string().optional(),
   prompt: z.string().min(1, "Chain step prompt cannot be empty"),
@@ -33,7 +35,8 @@ export type ChainStep = z.infer<typeof ChainStepSchema>;
 export interface ChainOptions {
   steps: ChainStep[];
   initialInput: string;
-  defaultModel: LanguageModel;
+  /** Required only when a step does not set its own `model`. */
+  defaultModel?: LanguageModel;
   defaultModelString: string;
   config: Config;
   /** Command-line overrides. They apply to every step. */
@@ -62,6 +65,23 @@ function addTokens(a?: number, b?: number): number | undefined {
   return a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
 }
 
+/** Resolve the model for one step, falling back to the default model. */
+function resolveStepModel(
+  options: ChainOptions,
+  index: number,
+  modelString: string,
+): LanguageModel {
+  if (options.steps[index]?.model) {
+    return resolveModel(modelString, options.config.customProviders);
+  }
+  if (!options.defaultModel) {
+    throw new Error(
+      `Step ${index + 1} does not set a model and no default model was provided.`,
+    );
+  }
+  return options.defaultModel;
+}
+
 /**
  * Execute a chain of LLM calls sequentially.
  *
@@ -78,7 +98,7 @@ function addTokens(a?: number, b?: number): number | undefined {
 export async function executeChain(
   options: ChainOptions,
 ): Promise<ChainResult> {
-  const steps = options.steps.map((step) => {
+  const steps = options.steps.map((step, i) => {
     const modelString = step.model
       ? resolveAlias(options.config, step.model)
       : options.defaultModelString;
@@ -95,9 +115,7 @@ export async function executeChain(
       ...step,
       modelString,
       requestOptions,
-      model: step.model
-        ? resolveModel(modelString, options.config.customProviders)
-        : options.defaultModel,
+      model: resolveStepModel(options, i, modelString),
     };
   });
 
@@ -106,6 +124,7 @@ export async function executeChain(
   let usage: ChainResult["usage"] = {};
 
   for (const [i, step] of steps.entries()) {
+    options.abortSignal?.throwIfAborted();
     const { model, modelString, requestOptions } = step;
     const prompt = step.prompt.replace(/\{\{input\}\}/g, () => currentInput);
 
@@ -122,6 +141,12 @@ export async function executeChain(
       system: step.system ?? requestOptions.system,
       prompt,
       abortSignal: options.abortSignal,
+    }).catch((err: unknown) => {
+      if (options.abortSignal?.aborted) throw err;
+      throw new Error(
+        `Step ${i + 1} (${modelString}): ${formatError(err, modelString)}`,
+        { cause: err },
+      );
     });
     checkCompletion({ ...result, label: `Step ${i + 1}` });
     finishReason = result.finishReason;
@@ -137,6 +162,9 @@ export async function executeChain(
         elapsedMs: performance.now() - startedAt,
         label: `step ${i + 1}: ${modelString}`,
       });
+    }
+    if (i < steps.length - 1 && !result.text.trim()) {
+      throw new Error(`Step ${i + 1} returned an empty response`);
     }
     currentInput = result.text;
 
@@ -155,6 +183,13 @@ export async function executeChain(
   };
 }
 
+/** Format a schema issue as `step N field: message`. */
+function formatChainIssue({ path, message }: z.core.$ZodIssue): string {
+  const [index, ...field] = path;
+  if (typeof index !== "number") return message;
+  return `${[`step ${index + 1}`, ...field].join(" ")}: ${message}`;
+}
+
 /**
  * Parse a chain definition from a JSON file.
  *
@@ -170,6 +205,18 @@ export async function loadChainConfig(path: string): Promise<ChainStep[]> {
   if (!(await file.exists())) {
     throw new Error(`Chain config not found: ${path}`);
   }
-  const raw = await file.json();
-  return ChainStepsSchema.parse(raw);
+  const content = await file.text();
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid JSON in chain config ${path}: ${message}`);
+  }
+  const result = ChainStepsSchema.safeParse(raw);
+  if (!result.success) {
+    const issues = result.error.issues.map(formatChainIssue).join("; ");
+    throw new Error(`Invalid chain config ${path}: ${issues}`);
+  }
+  return result.data;
 }

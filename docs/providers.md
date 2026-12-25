@@ -74,6 +74,8 @@ Add a `customProviders` entry to `~/.ai-pipe/config.json` for each OpenAI-compat
 
 Set `baseURL` to the server's API base, including its prefix such as `/v1`. Export the bearer token in the variable named by `apiKeyEnv`, or omit `apiKeyEnv` for an endpoint that accepts unauthenticated requests.
 
+Streaming requests ask the server for token usage through `stream_options`. If your server rejects that field, add `"includeUsage": false` to its entry. The `local` provider has no such setting, so define a server like that as a custom provider instead.
+
 Use any model ID your server accepts. In `edge/vendor/model`, ai-pipe sends `vendor/model` to the server. The full ID and its alias also work as the default model, in chain steps, and with `--diff`. Run `ai-pipe --providers` to list configured providers.
 
 ```bash

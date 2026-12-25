@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { APPLE_MODEL_ID, hasAppleFm } from "../apple.ts";
 import { detectLocalModels, listModels } from "../models.ts";
 
@@ -110,6 +110,41 @@ test("OpenAI discovery uses the live endpoint and configured credentials", async
     else process.env.OPENAI_BASE_URL = OPENAI_BASE_URL;
     if (OPENAI_API_KEY === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = OPENAI_API_KEY;
+    await server.stop(true);
+  }
+});
+
+test.each([
+  [
+    "malformed JSON",
+    () => new Response("nope"),
+    /^Could not fetch models from lab: .*JSON/,
+  ],
+  [
+    "an unexpected shape",
+    () => Response.json([{ id: "x" }]),
+    'Provider "lab" returned an invalid model list.',
+  ],
+  [
+    "no reply",
+    () => new Promise<Response>(() => {}),
+    "Could not fetch models from lab: request timed out",
+  ],
+])("model discovery reports %s", async (problem, reply, message) => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: reply });
+  const realTimeout = AbortSignal.timeout;
+  const timeout = spyOn(AbortSignal, "timeout").mockImplementation(() =>
+    realTimeout.call(AbortSignal, problem === "no reply" ? 50 : 5_000),
+  );
+  try {
+    await expect(
+      listModels("lab", {
+        customProviders: { lab: { baseURL: server.url.href } },
+      }),
+    ).rejects.toThrow(message);
+    expect(timeout).toHaveBeenCalledWith(5_000);
+  } finally {
+    timeout.mockRestore();
     await server.stop(true);
   }
 });

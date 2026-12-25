@@ -108,3 +108,30 @@ describe("CLI: session export --format", () => {
     expect(stderr.toLowerCase()).toContain("format");
   });
 });
+
+describe("CLI: session names with special characters", () => {
+  test("a session is reachable by its original and its listed name", async () => {
+    const original = "notes.v1/日本";
+    const source = join(testHome, "import.json");
+    await Bun.write(source, JSON.stringify(SESSION_MESSAGES));
+    expect(
+      (await runCLI(["session", "import", original, source])).exitCode,
+    ).toBe(0);
+
+    const { stdout: list } = await runCLI(["session", "list"]);
+    const listed = list.match(/notes_v1___-[0-9a-f]{12}/)?.[0] ?? "";
+    expect(listed).not.toBe("");
+
+    for (const name of [original, listed]) {
+      const { stdout } = await runCLI(["session", "export", name]);
+      expect(JSON.parse(stdout)).toEqual(SESSION_MESSAGES);
+    }
+
+    // The colliding name from older versions must not reach this session.
+    expect(
+      (await runCLI(["session", "delete", "notes_v1___"])).exitCode,
+    ).not.toBe(0);
+    expect((await runCLI(["session", "delete", original])).exitCode).toBe(0);
+    expect((await runCLI(["session", "export", listed])).exitCode).not.toBe(0);
+  }, 20_000);
+});

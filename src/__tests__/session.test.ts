@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,9 @@ import {
   exportSessionMarkdown,
   importSession,
   listSessions,
+  openSession,
+  sanitizeSessionName,
+  saveHistory,
 } from "../session.ts";
 
 // ── Test helpers ──────────────────────────────────────────────────────
@@ -41,6 +44,69 @@ function defaultHistoryPath(name: string): string {
   const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
   return join(home, ".ai-pipe", "history", `${name}.json`);
 }
+
+// ── sanitizeSessionName ───────────────────────────────────────────────
+
+describe("sanitizeSessionName", () => {
+  test("keeps valid names unchanged", () => {
+    for (const name of ["a_b", "valid-session_123", "__", "x".repeat(240)]) {
+      expect(sanitizeSessionName(name)).toBe(name);
+    }
+  });
+
+  test("gives names that share a replacement different results", () => {
+    const names = ["a.b", "a/b", "a_b", "日本", "中国", "__"];
+    expect(new Set(names.map(sanitizeSessionName)).size).toBe(names.length);
+  });
+
+  test("is stable, so existing files stay reachable", () => {
+    expect(sanitizeSessionName("a.b")).toBe("a_b-2e7336dc8eba");
+  });
+
+  test("is idempotent and safe as a filename", () => {
+    for (const name of ["a.b", "../../etc/passwd", "日本", "é".repeat(500)]) {
+      const sanitized = sanitizeSessionName(name);
+      expect(sanitized).toMatch(/^[A-Za-z0-9_-]+-[0-9a-f]{12}$/);
+      expect(sanitizeSessionName(sanitized)).toBe(sanitized);
+    }
+  });
+
+  test("keeps long names distinct and short enough to save", async () => {
+    const [a, b] = ["a", "b"].map((end) =>
+      sanitizeSessionName(`${"é".repeat(500)}${end}`),
+    ) as [string, string];
+    expect(a).not.toBe(b);
+    await saveHistory(a, [{ role: "user", content: "long" }]);
+    await deleteSession(a);
+  });
+});
+
+describe("legacy session notice", () => {
+  test("names the old session without loading it", async () => {
+    const legacy = `legacy_${Date.now()}`;
+    const session = sanitizeSessionName(legacy.replace("_", "."));
+    await saveHistory(legacy, [{ role: "user", content: "old" }]);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const opened = await openSession(session);
+      expect(opened.messages).toEqual([]);
+      expect(errors).toHaveBeenCalledTimes(1);
+      expect(errors.mock.calls[0]?.[0]).toContain(`session "${legacy}"`);
+
+      await expect(exportSessionJson(session)).rejects.toThrow("not found");
+      await expect(deleteSession(session)).rejects.toThrow("not found");
+      expect(errors).toHaveBeenCalledTimes(3);
+
+      await opened.save([{ role: "user", content: "new" }]);
+      await openSession(session);
+      expect(errors).toHaveBeenCalledTimes(3);
+    } finally {
+      errors.mockRestore();
+      await deleteSession(legacy);
+      await deleteSession(session).catch(() => {});
+    }
+  });
+});
 
 // ── exportSessionJson ─────────────────────────────────────────────────
 

@@ -110,6 +110,62 @@ describe("getPricing", () => {
     expect(mini).toEqual(pricingFor("openai", "gpt-4o-mini"));
   });
 
+  test.each([
+    ["openai", "o1-2024-12-17", "o1"],
+    ["openai", "o1-mini-2024-09-12", "o1-mini"],
+    ["openai", "o3-mini-2025-01-31", "o3-mini"],
+    ["openai", "gpt-4.5-preview-2025-02-27", "gpt-4.5-preview"],
+    ["anthropic", "claude-sonnet-4-5-20250929", "claude-sonnet-4-5"],
+    ["anthropic", "claude-sonnet-4-20250514", "claude-sonnet-4"],
+    ["anthropic", "claude-sonnet-4-0", "claude-sonnet-4"],
+    ["google", "gemini-1.5-pro-latest", "gemini-1.5-pro"],
+    ["google", "gemini-1.5-flash-001", "gemini-1.5-flash"],
+    ["google", "gemini-2.5-pro-preview-05-06", "gemini-2.5-pro"],
+    ["google", "gemini-2.5-flash-preview-09-2025", "gemini-2.5-flash"],
+    ["xai", "grok-3-beta", "grok-3"],
+    ["xai", "grok-3-mini-latest", "grok-3-mini"],
+    ["xai", "grok-2-1212", "grok-2"],
+    ["mistral", "mistral-small-2503", "mistral-small"],
+    ["mistral", "mistral-medium-latest", "mistral-medium"],
+    ["cohere", "command-r-08-2024", "command-r"],
+    ["cohere", "command-r-plus-08-2024", "command-r-plus"],
+  ])("%s/%s is priced as %s", (provider, modelId, key) => {
+    expect(getPricing(provider, modelId)).toEqual(pricingFor(provider, key));
+  });
+
+  test.each([
+    ["openai", "o1-pro"],
+    ["openai", "o1-pro-2025-03-19"],
+    ["openai", "gpt-4o-audio-preview"],
+    ["openai", "gpt-4o-mini-tts"],
+    ["openai", "default"],
+    ["openai", "constructor"],
+    ["constructor", "name"],
+    ["anthropic", "claude-sonnet-4-7"],
+    ["google", "gemini-2.5-flash-lite"],
+    ["google", "gemini-2.5-flash-preview-tts"],
+    ["google", "gemini-1.5-flash-8b"],
+    ["perplexity", "sonar-reasoning"],
+    ["perplexity", "sonar-reasoning-pro"],
+    ["xai", "grok-3-fast"],
+    ["xai", "grok-3-mini-fast"],
+    ["cohere", "command-r7b-12-2024"],
+    ["togetherai", "meta-llama/Llama-3.3-70b-Instruct-Turbo"],
+  ])("%s/%s has no known price", (provider, modelId) => {
+    expect(getPricing(provider, modelId)).toBeNull();
+  });
+
+  test.each([
+    "claude-sonnet-4-6",
+    "claude-sonnet-4-5@20250929",
+    "claude-sonnet-4-5-20250929-v1:0",
+  ])("anthropic/%s is priced", (modelId) => {
+    expect(getPricing("anthropic", modelId)).toEqual({
+      inputPrice: 3,
+      outputPrice: 15,
+    });
+  });
+
   test("returns exact model pricing for Google Gemini", () => {
     const pricing = expectPricing("google", "gemini-2.5-pro");
     expect(pricing.inputPrice).toBe(1.25);

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { APPLE_MODEL_ID, hasAppleFm } from "./apple.ts";
 import type { Config } from "./config.ts";
 import {
+  getCloudBaseURL,
   getProviderConfigEnvVar,
   getProviderEndpoint,
   ProviderIdSchema,
@@ -137,9 +138,7 @@ export async function listModels(
     const keyEnv = getProviderConfigEnvVar(builtIn.data);
     const apiKey = (keyEnv ? process.env[keyEnv] : undefined) || configKey;
     if (provider === "openai" && apiKey) {
-      const baseURL =
-        process.env.OPENAI_BASE_URL?.trim().replace(/\/+$/, "") ||
-        "https://api.openai.com/v1";
+      const baseURL = getCloudBaseURL("openai") ?? "https://api.openai.com/v1";
       modelIds = await listCompatibleModels(
         `${baseURL}/models`,
         provider,

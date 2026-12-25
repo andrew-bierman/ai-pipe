@@ -217,7 +217,7 @@ When `--session <name>` / `-C <name>` is used:
 - The assistant's response is appended and the history file is saved
 - If another process changed the file during the request, ai-pipe reports an error and leaves that file unchanged
 - Incomplete and empty responses are not saved
-- Session names are sanitized to allow only alphanumeric characters, hyphens, and underscores
+- Characters other than letters, numbers, hyphens, and underscores are replaced in the file name, and a short hash is added to keep different names separate
 
 ## Priority / Override Order
 

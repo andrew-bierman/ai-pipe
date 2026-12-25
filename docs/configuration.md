@@ -283,7 +283,9 @@ Valid:   chat, my-project, work_notes, session123
 Invalid: my project, chat/main, ../etc
 ```
 
-Invalid characters are automatically sanitized to underscores.
+In the file name, other characters become underscores and a short hash of the original name is added, so `a.b` and `a/b` stay separate sessions. `ai-pipe session list` shows that longer name. Every session command accepts either form.
+
+Versions before 1.4.0 did not add the hash. To continue such a session, use its underscore name, for example `-C my_project` for one started with `-C "my project"`.
 
 ### Where Sessions Are Stored
 

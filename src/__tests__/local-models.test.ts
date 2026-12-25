@@ -445,7 +445,8 @@ test("piped chat switches models and retries without duplicating context", async
           "First\n/model unknown/missing\n/model next\n/settings\n/retry\n/clear\nSecond\n/bye\n",
       },
     );
-    expect(result.exitCode).toBe(0);
+    // The unknown model is reported and fails the script, but chat goes on.
+    expect(result.exitCode).toBe(1);
     expect(result.stdout).toBe("Answer\nAnswer\nAnswer\n");
     expect(result.stderr).toContain('Unknown provider "unknown"');
     expect(result.stderr).toContain("Model: lmstudio/another/model");

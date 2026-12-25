@@ -9,18 +9,31 @@ import { APP } from "./constants.ts";
 const HOME_DIR = Bun.env.HOME ?? Bun.env.USERPROFILE ?? "";
 const HISTORY_DIR = join(HOME_DIR, APP.configDirName, "history");
 
+/** Leaves room in a 255-byte filename for ".json" and the temp file suffix. */
+const MAX_SANITIZED_LENGTH = 200;
+const HASH_LENGTH = 12;
+
 /**
  * Sanitize a session name by replacing invalid characters with underscores.
  *
  * Only alphanumeric characters, hyphens, and underscores are preserved.
  * All other characters are replaced with "_" to prevent directory traversal
- * and filesystem issues.
+ * and filesystem issues. A changed name also gets a hash of the original, so
+ * that names such as "a.b" and "a/b" stay separate sessions. Sanitizing the
+ * result again returns it unchanged.
  *
  * @param session - The raw session name to sanitize.
  * @returns A sanitized session name safe for use as a filename.
  */
 export function sanitizeSessionName(session: string): string {
-  return session.replace(/[^A-Za-z0-9_-]/g, "_");
+  const replaced = session.replace(/[^A-Za-z0-9_-]/g, "_");
+  if (replaced === session) return session;
+  const hash = new Bun.CryptoHasher("sha256")
+    .update(session)
+    .digest("hex")
+    .slice(0, HASH_LENGTH);
+  const base = replaced.slice(0, MAX_SANITIZED_LENGTH - HASH_LENGTH - 1);
+  return `${base}-${hash}`;
 }
 
 /** Zod schema for one multimodal content part in conversation history. */
@@ -47,6 +60,18 @@ export const HistorySchema = z.array(HistoryMessageSchema);
 
 function getHistoryPath(session: string): string {
   return join(HISTORY_DIR, `${session}.json`);
+}
+
+/**
+ * Point to the history that older versions saved without a hash. It is not
+ * loaded automatically, because several names may have shared that file.
+ */
+async function noticeLegacySession(session: string): Promise<void> {
+  const legacy = session.match(/^(.*_.*)-[0-9a-f]{12}$/)?.[1];
+  if (!legacy || !(await Bun.file(getHistoryPath(legacy)).exists())) return;
+  console.error(
+    `Notice: Earlier history for this name is in session "${legacy}". Use that name to continue it.`,
+  );
 }
 
 /** Read a session file, or return undefined when it does not exist. */
@@ -115,6 +140,7 @@ export interface OpenSession {
 export async function openSession(session: string): Promise<OpenSession> {
   const path = getHistoryPath(session);
   let expected = await readSessionFile(path);
+  if (expected === undefined) await noticeLegacySession(session);
   return {
     messages: expected === undefined ? [] : toModelMessages(path, expected),
     async save(messages) {
@@ -165,6 +191,7 @@ async function readSessionMessages(
   const path = getHistoryPath(sessionName);
   const content = await readSessionFile(path);
   if (content === undefined) {
+    await noticeLegacySession(sessionName);
     throw new Error(`Session "${sessionName}" not found`);
   }
   return parseHistory(path, content);
@@ -272,6 +299,7 @@ export async function deleteSession(sessionName: string): Promise<void> {
   const path = getHistoryPath(sessionName);
   const file = Bun.file(path);
   if (!(await file.exists())) {
+    await noticeLegacySession(sessionName);
     throw new Error(`Session "${sessionName}" not found`);
   }
   await unlink(path);
