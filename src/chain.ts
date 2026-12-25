@@ -148,8 +148,13 @@ export async function executeChain(
         { cause: err },
       );
     });
-    checkCompletion({ ...result, label: `Step ${i + 1}` });
+    // Spreading the result would drop these, because they are getters.
     finishReason = result.finishReason;
+    checkCompletion({
+      finishReason,
+      rawFinishReason: result.rawFinishReason,
+      label: `Step ${i + 1}`,
+    });
     usage = {
       inputTokens: addTokens(usage.inputTokens, result.usage.inputTokens),
       outputTokens: addTokens(usage.outputTokens, result.usage.outputTokens),
@@ -163,8 +168,10 @@ export async function executeChain(
         label: `step ${i + 1}: ${modelString}`,
       });
     }
-    if (i < steps.length - 1 && !result.text.trim()) {
-      throw new Error(`Step ${i + 1} returned an empty response`);
+    if (!result.text.trim()) {
+      const message = `Step ${i + 1} returned an empty response`;
+      if (i < steps.length - 1) throw new Error(message);
+      console.error(`Warning: ${message}.`);
     }
     currentInput = result.text;
 

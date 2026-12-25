@@ -199,6 +199,9 @@ ai-pipe -m google/gemini-4-neon -f report.pdf --page-range 3-7 --resolution high
 ```
 
 - A flag applies to every attached file of a matching type. It is an error if no attached file matches.
+- Attach the files to slice with `-f`. Only `--resolution` also works with `--image`.
+- Each slicing flag can be given once per command.
+- With `-C`, images from `--image` are sent again on later turns, but at the default resolution.
 - `--resolution` affects a spreadsheet only when `--layers` includes `visual`. Not every model accepts `ultra-high` for every file type.
 - Files are sent inside the request, so the provider's inline size limit applies.
 - Sessions save the names of these files, not their contents. Attach a file again to ask more about it.

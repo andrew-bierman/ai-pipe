@@ -1,13 +1,21 @@
 // A stdio MCP server: bun mcp-stdio-server.ts EVENTS_URL [MODE...]
 const [eventsUrl, ...modes] = process.argv.slice(2);
 const mode = (name: string) => modes.includes(name);
-const notify = (event: string) =>
-  fetch(`${eventsUrl}/${event}`, { method: "POST", body: `${process.pid}` });
+const notify = (event: string, pid = process.pid) =>
+  fetch(`${eventsUrl}/${event}`, { method: "POST", body: `${pid}` });
 
 if (mode("ignore-sigterm")) {
   process.on("SIGTERM", () => {});
   // Outlive stdin, but not a failed test run.
   setTimeout(() => process.exit(), 30_000);
+}
+if (mode("helper")) {
+  // Holds stdout open after this process ends, but not after a failed test run.
+  const helper = Bun.spawn(["sleep", "30"], {
+    stdio: ["ignore", "inherit", "ignore"],
+  });
+  helper.unref();
+  await notify("start", helper.pid);
 }
 await notify("start");
 

@@ -973,6 +973,23 @@ describe("alternative credential sets", () => {
     expect(request.headers.get("x-goog-api-key")).toBe("vertex-key");
   });
 
+  test("vertex uses the project and location when the API key is blank", () => {
+    process.env.GOOGLE_VERTEX_API_KEY = " ";
+    process.env.GOOGLE_VERTEX_PROJECT = "team ";
+    process.env.GOOGLE_VERTEX_LOCATION = "us-central1 ";
+    const url =
+      "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/team/locations/us-central1/publishers/google";
+    for (const model of [
+      resolveModel("vertex/gemini-test"),
+      resolveModel("vertex/gemini-test", undefined, globalThis.fetch),
+    ]) {
+      expect(model).toHaveProperty("config.baseURL", url);
+    }
+    expect(getModelCacheScope("vertex/gemini-test")?.endpoint).toBe(
+      "GOOGLE_VERTEX_PROJECT=team\nGOOGLE_VERTEX_LOCATION=us-central1",
+    );
+  });
+
   test("providers without a single key take no apiKeys.json entry", () => {
     for (const provider of ["bedrock", "vertex"] as const) {
       expect(acceptsConfigApiKey(provider)).toBe(false);

@@ -96,7 +96,7 @@ export async function readFiles(paths: string[]): Promise<string> {
  *
  * @param paths - Array of image file paths to read.
  * @returns An array of objects with `url` properties containing data URLs.
- * @throws If any image file does not exist.
+ * @throws If any image file does not exist or is empty.
  */
 export async function readImages(paths: string[]): Promise<{ url: string }[]> {
   return loadOrExit({
@@ -105,6 +105,7 @@ export async function readImages(paths: string[]): Promise<{ url: string }[]> {
       const file = Bun.file(path);
       const mimeType = file.type || "image/png";
       const dataUrl = await loadAsDataUrl(path, mimeType);
+      if (dataUrl.endsWith(",")) throw new Error(`Image is empty: ${path}`);
       return { url: dataUrl };
     },
     paths,

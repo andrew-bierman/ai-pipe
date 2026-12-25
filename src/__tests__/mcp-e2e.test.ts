@@ -124,6 +124,7 @@ function startHttp(
     const message = (await request.json()) as Message;
     if (message.id === undefined) return new Response(null, { status: 202 });
     const result = await reply(message);
+    if (result instanceof Response) return result;
     return new Response(
       result ? toEvent(message.id, result) : ": working\n\ndata: {",
       EVENT_STREAM,
@@ -309,6 +310,22 @@ describe("agent runs over stdio", () => {
     TIMEOUT,
   );
 
+  test.skipIf(process.platform === "win32").each([
+    ["finishes", [], '"type":"text"'],
+    ["crashes", ["crash-call"], 'MCP server "docs": Connection closed'],
+  ])(
+    "a server that %s does not have to stop its helper process",
+    async (_name, modes, expected) => {
+      const result = await runAgent(stdio("helper", ...modes));
+      expect(result.toolResult).toContain(expected);
+      expect(result.stdout).toBe("FINAL\n");
+      expect(result.exitCode).toBe(0);
+      // The helper was still there, so the run did not wait for it.
+      expect(pids.map(isAlive)).toEqual([true, false]);
+    },
+    TIMEOUT,
+  );
+
   test(
     "the server runs in the configured cwd",
     async () => {
@@ -422,6 +439,35 @@ describe("MCPManager", () => {
       expect(warnings).toEqual([
         expect.stringContaining("the server closed the connection"),
       ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a redirect is reported without the query, which may hold a key",
+    async () => {
+      const redirect = (request: Request) =>
+        Response.redirect(request.url.replace("/mcp", "/mcp/"), 307);
+      const moved = startHttp(defaultReply, redirect);
+      const later = startHttp(async (message) =>
+        message.method === "tools/call"
+          ? Response.redirect("/login?key=sekret", 302)
+          : defaultReply(message),
+      );
+      const { manager, warnings } = await connect({
+        moved: { ...moved, url: `${moved.url}?key=sekret` },
+        later: { ...later, url: `${later.url}?key=sekret` },
+      });
+      expect(warnings).toEqual([
+        expect.stringContaining(`the server redirects to ${moved.url}/. If`),
+      ]);
+      const { later__lookup } = await manager.getTools();
+      const error = await Promise.resolve(
+        later__lookup?.execute?.({}, { toolCallId: "c1", messages: [] }),
+      ).catch((err: Error) => err.message);
+      expect(error).toContain('MCP server "later": the server redirects to ');
+      expect(error).toContain("/login. If");
+      expect(warnings.join() + error).not.toContain("sekret");
     },
     TIMEOUT,
   );

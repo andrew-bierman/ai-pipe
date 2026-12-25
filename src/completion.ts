@@ -21,7 +21,8 @@ export interface FinishInfo {
  *
  * The AI SDK reports `other` both for a reason it does not recognize and for a
  * stream that ended without a finish chunk. Only the second is a failure, and
- * it is the one without a raw provider reason.
+ * it is the one without a raw provider reason. Some providers, such as
+ * OpenRouter, send a raw reason of `error`, which the SDK also maps to `other`.
  */
 export function assertComplete({
   finishReason,
@@ -30,7 +31,7 @@ export function assertComplete({
   label,
 }: FinishInfo): void {
   const prefix = label ? `${label}: ` : "";
-  if (finishReason === "error") {
+  if (finishReason === "error" || rawFinishReason === "error") {
     throw new IncompleteResponseError(
       `${prefix}The provider reported an error before finishing the response.`,
     );

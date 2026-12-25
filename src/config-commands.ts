@@ -314,10 +314,10 @@ export async function configShow(
     const required = PROVIDER_ENV_VARS[provider];
     const optional = PROVIDER_OPTIONAL_ENV_VARS[provider] ?? [];
     const envVars = [
-      ...(required.every((variable) => !!process.env[variable])
+      ...(required.every((variable) => !!process.env[variable]?.trim())
         ? required
         : []),
-      ...optional.filter((variable) => !!process.env[variable]),
+      ...optional.filter((variable) => !!process.env[variable]?.trim()),
     ];
     if (envVars.length > 0) {
       anyEnvSet = true;

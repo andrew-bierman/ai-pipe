@@ -3,6 +3,7 @@ import { CLI_ARGS } from "../cli-meta.ts";
 import {
   type CLIOptions,
   findFlagConflict,
+  findRepeatedSlicingFlags,
   findUnknownFlags,
   parseRepeatableFlag,
   resolveRequestOptions,
@@ -39,6 +40,17 @@ describe("findUnknownFlags", () => {
   test("ignores option values, lone dashes and everything after --", () => {
     expect(unknown("-s", "--be brief", "-", "--", "--anything")).toEqual([]);
   });
+});
+
+test("findRepeatedSlicingFlags counts both spellings and stops at --", () => {
+  expect(
+    findRepeatedSlicingFlags(
+      "--page-range 1 --pageRange=3 --fps 1 --sheet 1 --sheet 2".split(" "),
+    ),
+  ).toEqual(["--page-range", "--sheet"]);
+  expect(
+    findRepeatedSlicingFlags("-f a -f b --fps 1 -- --fps 2".split(" ")),
+  ).toEqual([]);
 });
 
 describe("findFlagConflict", () => {

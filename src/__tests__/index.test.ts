@@ -10,6 +10,7 @@ import {
   formatModelDiagnostics,
   HistoryMessageSchema,
   HistorySchema,
+  injectApiKeys,
   JsonOutputSchema,
   loadAsDataUrl,
   readFiles,
@@ -1546,4 +1547,45 @@ describe("formatModelDiagnostics", () => {
     });
     expect(out).toContain("[verbose] Credentials: OPENAI_API_KEY: missing");
   });
+
+  test("reports blank environment values as missing", () => {
+    const describeCredentials = (resolvedModel: string) =>
+      formatModelDiagnostics({
+        rawModel: resolvedModel,
+        resolvedModel,
+        modelSource: "cli",
+        aliasExpanded: false,
+        config: {
+          customProviders: {
+            proxy: { baseURL: "https://proxy.test", apiKeyEnv: "PROXY_KEY" },
+          },
+        },
+        apiKeyEnvVars: new Set(),
+        env: {
+          OPENAI_API_KEY: " ",
+          PROXY_KEY: " ",
+          GOOGLE_VERTEX_API_KEY: " ",
+        },
+      });
+    expect(describeCredentials("openai/x")).toContain(
+      "OPENAI_API_KEY: missing",
+    );
+    expect(describeCredentials("proxy/x")).toContain("PROXY_KEY: missing");
+    expect(describeCredentials("vertex/x")).toContain(
+      "Credentials: GOOGLE_VERTEX_PROJECT: missing",
+    );
+  });
+});
+
+test("injectApiKeys replaces a blank environment value", () => {
+  const saved = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = " ";
+  try {
+    const injected = injectApiKeys({ apiKeys: { groq: "from-config" } });
+    expect([...injected]).toEqual(["GROQ_API_KEY"]);
+    expect(process.env.GROQ_API_KEY).toBe("from-config");
+  } finally {
+    if (saved === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = saved;
+  }
 });

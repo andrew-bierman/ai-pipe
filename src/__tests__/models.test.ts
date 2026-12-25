@@ -115,6 +115,11 @@ test("OpenAI discovery uses the live endpoint and configured credentials", async
     expect(
       await listModels("openai", { apiKeys: { openai: "catalog-test-key" } }),
     ).toEqual(["openai/new-model"]);
+    // A blank variable must not hide the configured key.
+    process.env.OPENAI_API_KEY = "  ";
+    expect(
+      await listModels("openai", { apiKeys: { openai: "catalog-test-key" } }),
+    ).toEqual(["openai/new-model"]);
   } finally {
     if (OPENAI_BASE_URL === undefined) delete process.env.OPENAI_BASE_URL;
     else process.env.OPENAI_BASE_URL = OPENAI_BASE_URL;

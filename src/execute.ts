@@ -1,4 +1,5 @@
 import {
+  AISDKError,
   APICallError,
   type FilePart,
   generateText,
@@ -690,9 +691,14 @@ export async function executePrompt(
   }
 }
 
-/** First line of a message, shortened because some quote a whole response. */
+/**
+ * First line of a message, shortened because some quote a whole response.
+ * Providers control this text, so terminal control sequences are removed.
+ */
 function firstLine(message: string): string {
-  const line = message.trim().split("\n")[0] ?? "";
+  const line = new TerminalSanitizer().write(
+    message.trim().split(/[\r\n]/)[0] ?? "",
+  );
   return line.length > 300 ? `${line.slice(0, 300)}…` : line;
 }
 
@@ -703,25 +709,46 @@ function redactUrls(message: string): string {
   );
 }
 
-/** Drop query strings, which can hold keys, but keep links readable. */
-function redactQueries(message: string): string {
-  return message.replace(/(\bhttps?:\/\/[^\s"'<>?]+)\?[^\s"'<>]*/gi, "$1");
+/** Drop credentials and query strings, but keep links readable. */
+function redactLinks(message: string): string {
+  return message
+    .replace(/(\bhttps?:\/\/)[^\s"'<>/?#]*@/gi, "$1")
+    .replace(/(\bhttps?:\/\/[^\s"'<>?]+)\?[^\s"'<>]*/gi, "$1");
 }
 
-/** Describe a thrown value that is not an Error, such as a stream error part. */
-function formatNonError(err: unknown): string {
-  if (typeof err !== "object" || err === null) return String(err);
-  const { message, error } = err as { message?: unknown; error?: unknown };
+/** Find the message in an error body: `message`, `error.message` or `error`. */
+function findMessage(body: unknown): string | undefined {
+  if (typeof body !== "object" || body === null) return undefined;
+  const { message, error } = body as { message?: unknown; error?: unknown };
   const nested =
     typeof error === "object" && error !== null && "message" in error
       ? error.message
       : error;
   for (const candidate of [message, nested]) {
-    if (typeof candidate === "string" && candidate.trim())
-      return firstLine(candidate);
+    if (typeof candidate === "string" && candidate.trim()) return candidate;
   }
+  return undefined;
+}
+
+/**
+ * The provider's message for a failed request. The SDK reports only the status
+ * text when the body does not have the shape it expects.
+ */
+function getProviderMessage(err: Error): string {
+  if (!APICallError.isInstance(err) || err.data !== undefined)
+    return err.message;
   try {
-    return firstLine(JSON.stringify(err));
+    return findMessage(JSON.parse(err.responseBody ?? "")) ?? err.message;
+  } catch {
+    return err.message;
+  }
+}
+
+/** Describe a thrown value that is not an Error, such as a stream error part. */
+function formatNonError(err: unknown): string {
+  if (typeof err !== "object" || err === null) return String(err);
+  try {
+    return firstLine(redactLinks(findMessage(err) ?? JSON.stringify(err)));
   } catch {
     return `Unknown error with fields: ${Object.keys(err).join(", ")}`;
   }
@@ -739,13 +766,20 @@ export function formatError(err: unknown, modelString?: string): string {
   if (!(err instanceof Error)) return formatNonError(err);
   const statusCode = "statusCode" in err ? err.statusCode : undefined;
   if (typeof statusCode !== "number") {
-    if (!APICallError.isInstance(err)) return err.message;
+    // The SDK's error when a timeout ends the wait before a retry.
+    if (err.name === "AbortError" && err.message === "Delay was aborted")
+      return "The operation timed out while waiting to retry a failed request.";
+    // Some SDK errors quote the whole response and a multi-line cause.
+    if (!APICallError.isInstance(err))
+      return AISDKError.isInstance(err)
+        ? firstLine(redactLinks(err.message))
+        : err.message;
     const origin = URL.canParse(err.url) ? new URL(err.url).origin : undefined;
     const brief = firstLine(redactUrls(err.message));
     return origin ? `${brief} (${origin})` : brief;
   }
-  const brief = firstLine(redactQueries(err.message));
   if (statusCode < 400) {
+    const brief = firstLine(redactLinks(err.message));
     const cause =
       err.cause instanceof Error
         ? firstLine(redactUrls(err.cause.message))
@@ -761,11 +795,12 @@ export function formatError(err: unknown, modelString?: string): string {
     const keyVar = getProviderConfigEnvVar(parsed.data);
     return `Invalid API key.${keyVar ? ` Check your ${keyVar}.` : ""}`;
   }
+  const brief = firstLine(redactLinks(getProviderMessage(err)));
   if (statusCode === 429) {
     const hint = "Rate limited. Please wait and try again.";
     return brief ? `${hint} Provider message: ${brief}` : hint;
   }
-  return `API returned ${statusCode}: ${brief}`;
+  return `API returned ${statusCode}${brief ? `: ${brief}` : "."}`;
 }
 
 export interface DisplayCostOptions {

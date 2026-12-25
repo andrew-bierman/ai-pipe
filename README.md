@@ -279,7 +279,7 @@ The MCP config lists servers by name. Use `command` for a local server, or `url`
 }
 ```
 
-For a `url`, set `type` to `http` (streamable HTTP) or `sse`, which is the default. `mcpServers` also works as the top-level key. Servers with `"disabled": true` are skipped, and other unknown keys are ignored with a warning.
+For a `url`, set `type` to `http` (streamable HTTP) or `sse`, which is the default. `mcpServers` also works as the top-level key. Servers with `"disabled": true` are skipped, and other unknown keys are ignored with a warning. A server with invalid settings is skipped with a warning. A relative `cwd` starts from the directory where you run `ai-pipe`.
 
 `--mcp` also accepts the name of a built-in preset. `gemini-docs` connects to Google's public Gemini API docs server, which needs no credentials:
 

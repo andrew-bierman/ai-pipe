@@ -84,7 +84,7 @@ export async function detectLocalModels(config: Config): Promise<string[]> {
     "ollama",
     ...Object.keys(config.customProviders ?? {}),
   ];
-  if (process.env.AI_PIPE_LOCAL_BASE_URL) providers.push("local");
+  if (process.env.AI_PIPE_LOCAL_BASE_URL?.trim()) providers.push("local");
   if (hasAppleFm()) providers.push("apple");
   const results = await Promise.allSettled(
     providers.map((provider) => listModels(provider, config)),
@@ -146,7 +146,8 @@ export async function listModels(
       );
     }
     const keyEnv = getProviderConfigEnvVar(builtIn.data);
-    const apiKey = (keyEnv ? process.env[keyEnv] : undefined) || configKey;
+    const apiKey =
+      (keyEnv ? process.env[keyEnv]?.trim() : undefined) || configKey;
     if (provider === "openai" && apiKey) {
       const baseURL = getCloudBaseURL("openai") ?? "https://api.openai.com/v1";
       modelIds = await listCompatibleModels(

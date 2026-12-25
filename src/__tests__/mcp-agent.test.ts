@@ -1,7 +1,10 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+// More than runCLI allows, so a slow machine shows what the CLI printed.
+setDefaultTimeout(20_000);
 
 const CLI = join(import.meta.dir, "..", "index.ts");
 const tmpDir = tmpdir();
