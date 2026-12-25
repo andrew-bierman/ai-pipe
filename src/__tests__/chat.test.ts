@@ -25,38 +25,47 @@ describe("chat module exports", () => {
 
 describe("CLI: --chat flag", () => {
   const CLI = join(import.meta.dir, "..", "index.ts");
+  const TIMEOUT = 20_000;
   const testHome = mkdtempSync(join(tmpdir(), "ai-pipe-chat-"));
   afterAll(() => rmSync(testHome, { recursive: true, force: true }));
 
-  test("--chat appears in help output", async () => {
-    const proc = Bun.spawn(["bun", CLI, "--help"], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const stdout = await new Response(proc.stdout).text();
-    await proc.exited;
-    expect(stdout).toContain("--chat");
-    expect(stdout).toContain("interactive chat mode");
-  });
+  test(
+    "--chat appears in help output",
+    async () => {
+      const proc = Bun.spawn(["bun", CLI, "--help"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stdout = await new Response(proc.stdout).text();
+      await proc.exited;
+      expect(stdout).toContain("--chat");
+      expect(stdout).toContain("interactive chat mode");
+    },
+    TIMEOUT,
+  );
 
-  test("--chat without API key errors with missing env var", async () => {
-    const proc = Bun.spawn(["bun", CLI, "--chat"], {
-      stdin: new Blob(["exit\n"]),
-      stdout: "pipe",
-      stderr: "pipe",
-      env: {
-        ...process.env,
-        HOME: testHome,
-        USERPROFILE: testHome,
-        OPENAI_API_KEY: "",
-        ANTHROPIC_API_KEY: "",
-      },
-    });
-    const stderr = await new Response(proc.stderr).text();
-    const exitCode = await proc.exited;
-    expect(stderr).toContain("Missing required environment variable");
-    expect(exitCode).toBe(1);
-  });
+  test(
+    "--chat without API key errors with missing env var",
+    async () => {
+      const proc = Bun.spawn(["bun", CLI, "--chat"], {
+        stdin: new Blob(["exit\n"]),
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          HOME: testHome,
+          USERPROFILE: testHome,
+          OPENAI_API_KEY: "",
+          ANTHROPIC_API_KEY: "",
+        },
+      });
+      const stderr = await new Response(proc.stderr).text();
+      const exitCode = await proc.exited;
+      expect(stderr).toContain("Missing required environment variable");
+      expect(exitCode).toBe(1);
+    },
+    TIMEOUT,
+  );
 });
 
 // ── ChatOptions interface ───────────────────────────────────────────────

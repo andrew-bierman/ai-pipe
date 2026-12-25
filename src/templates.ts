@@ -53,7 +53,9 @@ export async function listTemplates(configDir?: string): Promise<string[]> {
   try {
     // Only scan for .md template files
     const glob = new Bun.Glob("*.md");
-    const templateFiles = await Array.fromAsync(glob.scan(templatesPath));
+    const templateFiles = await Array.fromAsync(
+      glob.scan({ cwd: templatesPath, followSymlinks: true }),
+    );
     const templates: string[] = templateFiles.map((path) =>
       basename(path, ".md"),
     );

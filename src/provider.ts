@@ -15,7 +15,13 @@ import { mistral } from "@ai-sdk/mistral";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { perplexity } from "@ai-sdk/perplexity";
-import { LoadSettingError, type ProviderV3 } from "@ai-sdk/provider";
+import {
+  APICallError,
+  type LanguageModelV3,
+  type LanguageModelV3CallOptions,
+  LoadSettingError,
+  type ProviderV3,
+} from "@ai-sdk/provider";
 import { createTogetherAI } from "@ai-sdk/togetherai";
 import { xai } from "@ai-sdk/xai";
 import { openrouter } from "@openrouter/ai-sdk-provider";
@@ -118,6 +124,66 @@ function lazyProvider(create: () => ProviderV3): ProviderV3 {
 
 function createOllamaProvider(): ReturnType<typeof createOllama> {
   return createOllama({ baseURL: getModelEndpoint("ollama") });
+}
+
+/**
+ * An Ollama chat model that honors abort signals, retries and provider options.
+ * ai-sdk-ollama ignores the call's signal and `providerOptions`, hides the HTTP
+ * status of failures, and its client logs to stdout while reading an error.
+ */
+function createOllamaModel(modelId: string): LanguageModelV3 {
+  const baseURL = getModelEndpoint("ollama");
+  const { provider, supportedUrls } = createOllama({ baseURL })(modelId);
+
+  async function call<T>(
+    { abortSignal, providerOptions }: LanguageModelV3CallOptions,
+    run: (model: LanguageModelV3) => PromiseLike<T>,
+  ): Promise<T> {
+    let failure: APICallError | undefined;
+    const ollamaFetch = async (
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ) => {
+      // The SDK repeats failed schema requests itself, whatever the retry limit.
+      if (failure) throw failure;
+      const signals = [init?.signal, abortSignal].filter((signal) => !!signal);
+      const response = await fetch(input, {
+        ...init,
+        signal: AbortSignal.any(signals),
+      });
+      if (response.ok) return response;
+      const responseBody = await response.text();
+      failure = new APICallError({
+        message: response.statusText,
+        url: response.url,
+        requestBodyValues: {},
+        statusCode: response.status,
+        responseHeaders: Object.fromEntries(response.headers),
+        responseBody,
+      });
+      throw failure;
+    };
+    const ollama = createOllama({
+      baseURL,
+      fetch: Object.assign(ollamaFetch, { preconnect: fetch.preconnect }),
+    });
+    try {
+      return await run(ollama(modelId, providerOptions?.ollama));
+    } catch (error) {
+      abortSignal?.throwIfAborted();
+      throw failure ?? error;
+    }
+  }
+
+  return {
+    specificationVersion: "v3",
+    provider,
+    modelId,
+    supportedUrls,
+    doGenerate: (options) =>
+      call(options, (model) => model.doGenerate(options)),
+    doStream: (options) => call(options, (model) => model.doStream(options)),
+  };
 }
 
 const AZURE_API_KEY_ENV_VARS = ["AZURE_AI_API_KEY", "AZURE_API_KEY"] as const;
@@ -235,6 +301,7 @@ const providers = {
   vertex: lazyProvider(() => createVertexProvider()),
   ollama: {
     ...lazyProvider(createOllamaProvider),
+    languageModel: createOllamaModel,
     rerankingModel: (modelId: string) =>
       createOllamaProvider().rerankingModel(modelId),
   },

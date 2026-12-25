@@ -80,8 +80,13 @@ export async function readFiles(paths: string[]): Promise<string> {
   const parts = await loadOrExit({
     label: "File",
     fn: async (path: string) => {
-      const file = Bun.file(path);
-      return `# ${path}\n\`\`\`\n${await file.text()}\n\`\`\``;
+      const text = await Bun.file(path).text();
+      // A fence longer than any in the file keeps the file from closing it.
+      let fence = "```";
+      for (const [ticks] of text.matchAll(/`{3,}/g)) {
+        if (ticks.length >= fence.length) fence = `${ticks}\``;
+      }
+      return `# ${path}\n${fence}\n${text}\n${fence}`;
     },
     paths,
   });
@@ -141,7 +146,7 @@ export function buildPrompt({
 }
 
 /**
- * Read all remaining data from standard input as a UTF-8 string.
+ * Read all remaining data from standard input as text.
  *
  * @returns The stdin content with trailing whitespace trimmed.
  */
@@ -150,5 +155,6 @@ export async function readStdin(): Promise<string> {
   for await (const chunk of Bun.stdin.stream()) {
     chunks.push(Buffer.from(chunk));
   }
-  return Buffer.concat(chunks).toString("utf-8").trimEnd();
+  // Like Bun.file().text(), this removes a byte order mark and decodes UTF-16.
+  return (await new Blob(chunks).text()).trimEnd();
 }

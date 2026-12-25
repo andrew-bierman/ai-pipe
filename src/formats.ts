@@ -91,14 +91,14 @@ function toCsv(data: JsonOutput): string {
 /**
  * Escape a field value for safe CSV output per RFC 4180.
  *
- * If the field contains commas, double quotes, or newlines, it is wrapped
+ * If the field contains commas, double quotes, or line breaks, it is wrapped
  * in double quotes. Any internal double quotes are escaped by doubling them.
  *
  * @param field - The field value to escape.
  * @returns The escaped CSV field.
  */
 function csvEscapeField(field: string): string {
-  if (field.includes(",") || field.includes('"') || field.includes("\n")) {
+  if (/[",\r\n]/.test(field)) {
     const escaped = field.replace(/"/g, '""');
     return `"${escaped}"`;
   }

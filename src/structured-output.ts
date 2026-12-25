@@ -26,6 +26,29 @@ function compileSchema(definition: object) {
   );
 }
 
+/** Rewrite JSON compactly, keeping integers that a double would round. */
+function compactJson(text: string): string {
+  // Not in TypeScript's library types yet.
+  const { parse, rawJSON } = JSON as unknown as {
+    parse(
+      text: string,
+      reviver: (
+        key: string,
+        value: unknown,
+        ctx: { source: string },
+      ) => unknown,
+    ): unknown;
+    rawJSON(text: string): unknown;
+  };
+  return JSON.stringify(
+    parse(text, (_key, value, { source }) =>
+      Number.isInteger(value) && !Number.isSafeInteger(value)
+        ? rawJSON(source)
+        : value,
+    ),
+  );
+}
+
 export async function loadStructuredOutput(path: string) {
   const file = Bun.file(path);
   if (!(await file.exists())) throw new Error(`Schema file not found: ${path}`);
@@ -68,7 +91,7 @@ export async function loadStructuredOutput(path: string) {
             : "Model output does not match the schema.",
         );
       }
-      return JSON.stringify(value);
+      return compactJson(text);
     },
   };
 }

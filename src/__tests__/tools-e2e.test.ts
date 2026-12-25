@@ -178,7 +178,7 @@ describe("--tools", () => {
     async () => {
       const result = await runCli(["--tools=", "hi"]);
       expect(result.exitCode).toBe(1);
-      expect(result.stderr).toContain("Tools config path is empty");
+      expect(result.stderr).toContain("Missing value for --tools");
       expect(requests).toHaveLength(0);
     },
     TIMEOUT,

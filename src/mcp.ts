@@ -1,7 +1,11 @@
 import { ChildProcess } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { createMCPClient, type MCPClient } from "@ai-sdk/mcp";
+import {
+  createMCPClient,
+  type MCPClient,
+  type MCPTransport,
+} from "@ai-sdk/mcp";
 import { Experimental_StdioMCPTransport } from "@ai-sdk/mcp/mcp-stdio";
 import type { Tool } from "ai";
 import { z } from "zod";
@@ -312,6 +316,51 @@ function lostReplyEvent(requestBody: unknown): string | undefined {
   return `\n\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, error })}\n\n`;
 }
 
+/**
+ * Rewrite results that the SDK can't use. It rejects a whole result over an
+ * audio part, or when only `structuredContent` is set, and shows the model
+ * nothing when `content` is empty.
+ */
+function repairResult(result: object): object {
+  const { content, structuredContent } = result as {
+    content?: unknown;
+    structuredContent?: unknown;
+  };
+  const isEmpty =
+    content === undefined || (Array.isArray(content) && content.length === 0);
+  if (isEmpty && structuredContent != null) {
+    const text = JSON.stringify(structuredContent);
+    return { ...result, content: [{ type: "text", text }] };
+  }
+  if (!Array.isArray(content)) return result;
+  return {
+    ...result,
+    content: content.map((part) =>
+      part?.type === "audio"
+        ? { type: "text", text: `[${part.mimeType} audio omitted]` }
+        : part,
+    ),
+  };
+}
+
+/** The SDK has no hook for results and hides the transport of a URL server. */
+function repairResults(client: MCPClient): void {
+  const { transport } = client as unknown as {
+    transport?: Pick<MCPTransport, "onmessage">;
+  };
+  const onmessage = transport?.onmessage;
+  if (!transport || !onmessage) return;
+  transport.onmessage = (message) =>
+    onmessage(
+      "result" in message
+        ? {
+            ...message,
+            result: repairResult(message.result) as typeof message.result,
+          }
+        : message,
+    );
+}
+
 /** List every page of a server's tools. */
 async function listTools(client: MCPClient, signal: AbortSignal) {
   const seen = new Set<string>();
@@ -320,6 +369,8 @@ async function listTools(client: MCPClient, signal: AbortSignal) {
   while (page.nextCursor != null) {
     const cursor = page.nextCursor;
     if (seen.has(cursor)) {
+      // Some servers end the list with an empty cursor instead of none.
+      if (cursor === "") break;
       throw new Error(`tool list repeats the page cursor "${cursor}"`);
     }
     seen.add(cursor);
@@ -523,8 +574,12 @@ export class MCPManager {
           const isStream = response.headers
             .get("content-type")
             ?.includes("text/event-stream");
-          if (init?.method !== "POST" || !isStream) return response;
-          return withCleanEnd(response, () => lostReplyEvent(init.body));
+          if (!isStream) return response;
+          // The SDK reopens a GET stream that fails, and its timer would delay
+          // the exit. No replies come from that stream.
+          return withCleanEnd(response, () =>
+            init?.method === "POST" ? lostReplyEvent(init.body) : undefined,
+          );
         };
         client = await createMCPClient({
           initializationOptions,
@@ -542,6 +597,7 @@ export class MCPManager {
         });
       }
 
+      repairResults(client);
       const tools: Record<string, Tool> = {};
       const listed = await listTools(client, setupSignal);
       for (const [toolName, tool] of Object.entries(listed)) {

@@ -58,7 +58,7 @@ async function writeLastCheckTimestamp(
   lastCheckPath: string = UPDATE_CHECK_FILE,
 ): Promise<void> {
   const { mkdir } = await import("node:fs/promises");
-  await mkdir(dirname(lastCheckPath), { recursive: true });
+  await mkdir(dirname(lastCheckPath), { recursive: true, mode: 0o700 });
   await Bun.write(lastCheckPath, String(Date.now()));
 }
 

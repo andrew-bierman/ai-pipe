@@ -1,5 +1,15 @@
-import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import {
+  chmod,
+  mkdir,
+  realpath,
+  rename,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+
+/** Leaves room for the temp suffix in a 255-byte filename. */
+const MAX_TEMP_BASE_LENGTH = 200;
 
 let tempFileCounter = 0;
 
@@ -13,21 +23,23 @@ export interface AtomicWriteOptions {
 /**
  * Write a text file atomically by writing to a sibling temporary file and
  * renaming it into place. A failed write never truncates or replaces the
- * destination file.
+ * destination file. A symlink is kept, and the file it points to is replaced.
  */
 export async function writeFileAtomic(
   filePath: string,
   data: string,
   options?: AtomicWriteOptions,
 ): Promise<void> {
-  const dir = dirname(filePath);
+  const target = await realpath(filePath).catch(() => filePath);
+  const dir = dirname(target);
   await mkdir(dir, {
     recursive: true,
     mode: options?.dirMode ?? 0o700,
   });
 
   const suffix = `${process.pid}-${Date.now()}-${++tempFileCounter}`;
-  const tempPath = `${filePath}.tmp-${suffix}`;
+  const base = basename(target).slice(0, MAX_TEMP_BASE_LENGTH);
+  const tempPath = join(dir, `${base}.tmp-${suffix}`);
 
   try {
     // Owner-only from creation, so private data is never briefly readable.
@@ -35,7 +47,7 @@ export async function writeFileAtomic(
     if (options?.mode !== undefined && options.mode !== 0o600) {
       await chmod(tempPath, options.mode);
     }
-    await rename(tempPath, filePath);
+    await rename(tempPath, target);
   } catch (err) {
     try {
       await unlink(tempPath);

@@ -216,6 +216,11 @@ export interface CalculateCostOptions {
   usage: UsageInfo;
 }
 
+/** Whether the provider left out token usage, so that no cost is known. */
+export function isUsageMissing(usage: UsageInfo): boolean {
+  return usage.inputTokens === undefined && usage.outputTokens === undefined;
+}
+
 /**
  * Calculate the USD cost of an LLM request from token usage.
  * Breaking change (pre-1.0): signature changed from positional args to object param.
