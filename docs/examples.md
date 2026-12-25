@@ -158,6 +158,36 @@ ai-pipe -m openai/gpt-4o -i receipt.jpg "extract all text and amounts from this 
 
 ---
 
+## Slicing Files (Gemini 3 or Later)
+
+`google/` and `vertex/` models read PDF, Office, audio, and video files natively. Slicing flags limit what is processed and billed.
+
+### Summarize a few pages of a PDF
+
+```bash
+ai-pipe -m google/gemini-4-neon -f report.pdf --page-range 3-7 "summarize these pages"
+```
+
+### Scan a long document cheaply, then look closely
+
+```bash
+ai-pipe -m google/gemini-4-neon -f slides.pptx --layers page-text "which slides cover pricing?"
+ai-pipe -m google/gemini-4-neon -f slides.pptx --page-range 12 --resolution high "explain this chart"
+```
+
+### Audit part of a spreadsheet
+
+```bash
+ai-pipe -m google/gemini-4-neon -f model.xlsx --sheet 2 --cells A1:H50 --layers data,formulas,visual "check the formulas"
+```
+
+### Ask about part of a recording
+
+```bash
+ai-pipe -m google/gemini-4-neon -f interview.mp3 --time-range 1:00-2:30 "summarize this segment"
+ai-pipe -m google/gemini-4-neon -f demo.mp4 --time-range 90- --fps 2 "list the steps shown"
+```
+
 ## Models and Providers
 
 ### OpenAI
@@ -207,6 +237,10 @@ ai-pipe -m perplexity/sonar "what happened in AI news today"
 ```bash
 ai-pipe -m ollama/llama3 "runs entirely on your machine"
 ai-pipe -m ollama/codellama "local code assistant"
+
+# Built-in Gemma 4 alias; pull the model first
+ollama pull gemma4:e4b
+cat notes.md | ai-pipe -m gemma4-e4b "summarize this"
 ```
 
 ### OpenRouter (multi-provider gateway)
@@ -598,6 +632,25 @@ cat > ./project-ai-config/config.json << 'EOF'
 EOF
 
 ai-pipe -c ./project-ai-config "explain the architecture"
+```
+
+### Look up the Gemini API docs
+
+```bash
+ai-pipe --agent --mcp gemini-docs \
+  --agent-tools gemini-docs__gemini_search_docs,gemini-docs__gemini_get_doc \
+  "How do I stream responses from the Gemini API in Python?"
+```
+
+`gemini-docs` is a built-in preset for Google's public docs server and needs no credentials. The search queries the model writes are sent to that server. To use it alongside other servers, add it to your MCP config file:
+
+```json
+{
+  "servers": {
+    "gemini-docs": { "type": "http", "url": "https://gemini-api-docs-mcp.dev" },
+    "docs": { "command": "bun", "args": ["./docs-server.ts"] }
+  }
+}
 ```
 
 ### Combine everything

@@ -6,6 +6,7 @@ import {
 } from "./cli-meta.ts";
 import { APP, type Shell, ShellSchema } from "./constants.ts";
 import { OutputFormatSchema } from "./formats.ts";
+import { MEDIA_RESOLUTIONS } from "./media.ts";
 import { SUPPORTED_PROVIDERS } from "./provider.ts";
 
 const providers = SUPPORTED_PROVIDERS.join(" ");
@@ -51,6 +52,17 @@ const COMPLETION_HINTS: Readonly<Record<string, CompletionHint>> = {
   template: { kind: "value", valueHint: "template" },
   file: { kind: "files", valueHint: "file", repeatable: true },
   image: { kind: "files", valueHint: "file", repeatable: true },
+  "page-range": { kind: "value", valueHint: "pages" },
+  sheet: { kind: "value", valueHint: "number" },
+  cells: { kind: "value", valueHint: "range" },
+  "time-range": { kind: "value", valueHint: "range" },
+  fps: { kind: "value", valueHint: "fps" },
+  resolution: {
+    kind: "choices",
+    valueHint: "level",
+    choices: MEDIA_RESOLUTIONS,
+  },
+  layers: { kind: "value", valueHint: "layers" },
   schema: { kind: "files", valueHint: "schema" },
   format: {
     kind: "choices",

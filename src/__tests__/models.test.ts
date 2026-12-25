@@ -1,6 +1,16 @@
 import { expect, spyOn, test } from "bun:test";
 import { APPLE_MODEL_ID, hasAppleFm } from "../apple.ts";
-import { detectLocalModels, listModels } from "../models.ts";
+import { detectLocalModels, GEMMA4_PRESETS, listModels } from "../models.ts";
+
+test("maps Gemma 4 presets to published Ollama tags", () => {
+  expect(GEMMA4_PRESETS).toEqual({
+    "gemma4-e2b": "ollama/gemma4:e2b",
+    "gemma4-e4b": "ollama/gemma4:e4b",
+    "gemma4-12b": "ollama/gemma4:12b",
+    "gemma4-26b-moe": "ollama/gemma4:26b",
+    "gemma4-31b": "ollama/gemma4:31b",
+  });
+});
 
 test("discovers native Ollama and compatible models with per-provider settings", async () => {
   const ollamaHost = process.env.OLLAMA_HOST;

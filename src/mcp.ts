@@ -68,6 +68,16 @@ export const MCPConfigSchema = z.object({
 /** The full MCP config file format. */
 export type MCPConfig = z.infer<typeof MCPConfigSchema>;
 
+/** Configs built into ai-pipe, by the name that `--mcp` accepts. */
+export const MCP_PRESETS: Readonly<Record<string, MCPConfig>> = {
+  // Google's public Gemini API docs server. It needs no credentials.
+  "gemini-docs": {
+    servers: {
+      "gemini-docs": { type: "http", url: "https://gemini-api-docs-mcp.dev" },
+    },
+  },
+};
+
 /** Check whether a server config uses stdio transport. */
 function isStdioConfig(
   config: ServerConfig,
@@ -103,18 +113,26 @@ function warnUnknownKeys(where: string, value: object, known: object): void {
 }
 
 /**
- * Load and validate an MCP config file from disk.
+ * Load and validate an MCP config file from disk, or get a built-in preset.
  *
- * A file with `mcpServers` instead of `servers` is also accepted.
+ * A file with `mcpServers` instead of `servers` is also accepted. An existing
+ * file wins over a preset with the same name.
  *
- * @param configPath - Absolute or relative path to the MCP config JSON file.
- * @returns The validated MCPConfig object.
- * @throws If the file does not exist, contains invalid JSON, or fails validation.
+ * @param configPath - Absolute or relative path to the MCP config JSON file, or a name from MCP_PRESETS.
+ * @returns The validated MCPConfig object. Presets are copied.
+ * @throws If there is no such file or preset, or the file contains invalid JSON or fails validation.
  */
 export async function loadMCPConfig(configPath: string): Promise<MCPConfig> {
   const file = Bun.file(configPath);
   if (!(await file.exists())) {
-    throw new Error(`MCP config file not found: ${configPath}`);
+    const preset = Object.hasOwn(MCP_PRESETS, configPath)
+      ? MCP_PRESETS[configPath]
+      : undefined;
+    if (preset) return structuredClone(preset);
+    const names = Object.keys(MCP_PRESETS).join(", ");
+    throw new Error(
+      `MCP config file not found: ${configPath} (available presets: ${names})`,
+    );
   }
 
   let parsed: unknown;
