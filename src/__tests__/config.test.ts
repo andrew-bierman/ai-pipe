@@ -970,6 +970,32 @@ describe("resolveAlias", () => {
     expect(resolveAlias(config, "openai/o1")).toBe("openai/o1");
   });
 
+  test.each([
+    ["gemma4-e2b", "ollama/gemma4:e2b"],
+    ["gemma4-e4b", "ollama/gemma4:e4b"],
+    ["gemma4-12b", "ollama/gemma4:12b"],
+    ["gemma4-26b-moe", "ollama/gemma4:26b"],
+    ["gemma4-31b", "ollama/gemma4:31b"],
+  ])("resolves the built-in preset %s", (name, expected) => {
+    expect(resolveAlias({}, name)).toBe(expected);
+    expect(resolveAlias({ aliases: { mine: name } }, "mine")).toBe(expected);
+  });
+
+  test("prefers a user alias over a built-in preset", () => {
+    const aliases = { "gemma4-e4b": "openai/gpt-4o" };
+    expect(resolveAlias({ aliases }, "gemma4-e4b")).toBe("openai/gpt-4o");
+    expect(resolveAlias({ aliases }, "gemma4-e2b")).toBe("ollama/gemma4:e2b");
+  });
+
+  test("detects a cycle through a user alias that shadows a preset", () => {
+    const aliases = { "gemma4-e4b": "mine", mine: "gemma4-e4b" };
+    expect(() => resolveAlias({ aliases }, "mine")).toThrow("form a cycle");
+  });
+
+  test("does not resolve inherited object properties as presets", () => {
+    expect(resolveAlias({}, "toString")).toBe("toString");
+  });
+
   test("handles alias with special characters in value", () => {
     const config = {
       aliases: {

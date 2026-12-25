@@ -56,6 +56,8 @@ export interface CacheKeyParams {
   generation?: GenerationSettings;
   /** Attached image data URLs (or `{ url }` objects), hashed into the cache key. */
   images?: { url: string }[] | string[];
+  /** Native file attachments and how they are sliced, hashed into the key. */
+  attachments?: readonly unknown[];
 }
 
 /** Hash ordered image data URLs so cache keys differ by image content. */
@@ -89,6 +91,13 @@ export function buildCacheKey(params: CacheKeyParams): string {
         ? params.generation
         : undefined,
     ...(imageHash ? { imageHash } : {}),
+    ...(params.attachments?.length
+      ? {
+          attachmentHash: new Bun.CryptoHasher("sha256")
+            .update(JSON.stringify(params.attachments))
+            .digest("hex"),
+        }
+      : {}),
   };
   hasher.update(JSON.stringify(keyPayload));
   return hasher.digest("hex");

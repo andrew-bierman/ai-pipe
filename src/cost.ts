@@ -115,7 +115,12 @@ export const PRICING: Record<string, ProviderPricing> = {
     default: { inputPrice: 2.5, outputPrice: 10.0 },
   },
   ollama: {
-    // Ollama runs locally
+    // Local tags only: Ollama's cloud tags, such as gemma4:31b-cloud, run remotely
+    "gemma4:e2b": { inputPrice: 0.0, outputPrice: 0.0 },
+    "gemma4:e4b": { inputPrice: 0.0, outputPrice: 0.0 },
+    "gemma4:12b": { inputPrice: 0.0, outputPrice: 0.0 },
+    "gemma4:26b": { inputPrice: 0.0, outputPrice: 0.0 },
+    "gemma4:31b": { inputPrice: 0.0, outputPrice: 0.0 },
     default: { inputPrice: 0.0, outputPrice: 0.0 },
   },
   huggingface: {
@@ -171,7 +176,8 @@ const RELEASE_SUFFIX =
  *
  * Matches the longest model key (case-insensitive) that the ID equals or
  * extends with a release suffix, e.g. "gpt-4o-mini-2024-07-18" matches
- * "gpt-4o-mini". Provider "default" entries are never used.
+ * "gpt-4o-mini". Ollama tags must match exactly, because a suffix can name a
+ * cloud model. Provider "default" entries are never used.
  *
  * @param provider - Provider ID (e.g., "openai", "anthropic").
  * @param modelId - Model identifier within the provider (e.g., "gpt-4o").
@@ -192,7 +198,9 @@ export function getPricing(
       key !== "default" &&
       key.length > bestKeyLength &&
       normalizedModelId.startsWith(key.toLowerCase()) &&
-      RELEASE_SUFFIX.test(normalizedModelId.slice(key.length))
+      (provider === "ollama"
+        ? normalizedModelId.length === key.length
+        : RELEASE_SUFFIX.test(normalizedModelId.slice(key.length)))
     ) {
       bestMatch = pricing;
       bestKeyLength = key.length;

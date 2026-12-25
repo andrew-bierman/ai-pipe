@@ -45,12 +45,46 @@ export const CLI_ARGS = {
   file: {
     type: "string",
     alias: "f",
-    description: "Include file contents in prompt (repeatable)",
+    description:
+      "Include file in prompt; google/vertex read PDF, Office, audio and video natively (repeatable)",
   },
   image: {
     type: "string",
     alias: "i",
     description: "Include image in prompt for vision models (repeatable)",
+  },
+  pageRange: {
+    type: "string",
+    description:
+      "Pages of attached documents (3-7, 3, 3- or -7; google/vertex)",
+  },
+  sheet: {
+    type: "string",
+    description:
+      "Sheet of attached spreadsheets, counted from 1 (google/vertex)",
+  },
+  cells: {
+    type: "string",
+    description: "Cells of attached spreadsheets (A1:H50; google/vertex)",
+  },
+  timeRange: {
+    type: "string",
+    description:
+      "Part of attached audio or video (90-165, 1:30-2:45; google/vertex)",
+  },
+  fps: {
+    type: "string",
+    description: "Frames per second to sample from video (0-24; google/vertex)",
+  },
+  resolution: {
+    type: "string",
+    description:
+      "Media resolution (low, medium, high, ultra-high; google/vertex)",
+  },
+  layers: {
+    type: "string",
+    description:
+      "Content layers to read, such as page-text or formulas (google/vertex)",
   },
   json: {
     type: "boolean",
@@ -166,7 +200,7 @@ export const CLI_ARGS = {
   },
   mcp: {
     type: "string",
-    description: "Path to MCP server configuration file (JSON)",
+    description: "Path to MCP config file (JSON), or a preset: gemini-docs",
   },
   agent: {
     type: "boolean",

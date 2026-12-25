@@ -9,6 +9,7 @@ import {
   PRICING,
   parseModelString,
 } from "../cost.ts";
+import { GEMMA4_PRESETS } from "../models.ts";
 
 /** Assert that pricing resolves and narrow the nullable return type. */
 function expectPricing(provider: string, modelId: string): ModelPricing {
@@ -289,6 +290,21 @@ describe("calculateCost", () => {
     expect(cost.totalCost).toBe(0);
     expect(cost.inputTokens).toBe(0);
     expect(cost.outputTokens).toBe(0);
+  });
+
+  test.each(Object.values(GEMMA4_PRESETS))("prices %s at zero", (model) => {
+    const { provider, modelId } = parseModelString(model);
+    const usage = { inputTokens: 100_000, outputTokens: 100_000 };
+    expect(calculateCost({ provider, modelId, usage })?.totalCost).toBe(0);
+  });
+
+  test.each([
+    "gemma4",
+    "gemma4:cloud",
+    "gemma4:31b-cloud",
+    "gemma4:31b-preview",
+  ])("does not price Ollama tag %s as local", (modelId) => {
+    expect(getPricing("ollama", modelId)).toBeNull();
   });
 
   test("returns null for Ollama default-only provider", () => {

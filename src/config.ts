@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import { z } from "zod";
 
 import { APP } from "./constants.ts";
+import { GEMMA4_PRESETS } from "./models.ts";
 import {
   acceptsConfigApiKey,
   CustomProvidersSchema,
@@ -172,7 +173,8 @@ export function getGenerationSettings(
 /**
  * Resolve a model alias or bare provider name to its full model string.
  *
- * Aliases may point to other aliases. If the result is exactly the name of a
+ * Aliases may point to other aliases or to a built-in Gemma 4 preset, and win
+ * over a preset of the same name. If the result is exactly the name of a
  * provider with `providers.<name>.model` configured, that model is used.
  * Anything else is returned unchanged.
  *
@@ -182,7 +184,10 @@ export function getGenerationSettings(
  * @throws If the aliases form a cycle.
  */
 export function resolveAlias(config: Config, modelString: string): string {
-  const resolved = followAlias(config.aliases ?? {}, modelString);
+  const target = followAlias(config.aliases ?? {}, modelString);
+  const resolved = Object.hasOwn(GEMMA4_PRESETS, target)
+    ? (GEMMA4_PRESETS[target] as string)
+    : target;
   const providers = config.providers ?? {};
   const providerModel = Object.hasOwn(providers, resolved)
     ? providers[resolved]?.model

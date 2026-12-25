@@ -19,6 +19,16 @@ const CLOUD_CATALOG_IDS: Readonly<Record<string, string>> = {
   vertex: "google-vertex",
 };
 
+/** Built-in aliases for Gemma 4 models served by Ollama. */
+export const GEMMA4_PRESETS: Readonly<Record<string, string>> = {
+  "gemma4-e2b": "ollama/gemma4:e2b",
+  "gemma4-e4b": "ollama/gemma4:e4b",
+  "gemma4-12b": "ollama/gemma4:12b",
+  // Ollama publishes the 26B A4B mixture-of-experts model as plain "26b"
+  "gemma4-26b-moe": "ollama/gemma4:26b",
+  "gemma4-31b": "ollama/gemma4:31b",
+};
+
 const OpenAIModelList = z.object({
   data: z.array(z.object({ id: z.string().min(1) })),
 });

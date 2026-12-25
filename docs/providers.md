@@ -49,6 +49,25 @@ ollama pull llama3
 ai-pipe -m ollama/llama3 "say hello"
 ```
 
+Gemma 4 has built-in aliases:
+
+| Alias | Ollama tag |
+|---|---|
+| `gemma4-e2b` | `gemma4:e2b` |
+| `gemma4-e4b` | `gemma4:e4b` |
+| `gemma4-12b` | `gemma4:12b` |
+| `gemma4-26b-moe` | `gemma4:26b` |
+| `gemma4-31b` | `gemma4:31b` |
+
+Pull the model before using its alias. ai-pipe does not download it for you.
+
+```bash
+ollama pull gemma4:e4b
+cat notes.md | ai-pipe -m gemma4-e4b "summarize this"
+```
+
+An alias with the same name in `config.json` replaces the built-in one.
+
 ### Apple Intelligence
 
 On a Mac with macOS 27 and Apple Intelligence enabled, `apple/on-device` works without an adapter or API key. It accepts text prompts only.
@@ -151,6 +170,39 @@ ai-pipe -m google/gemini-2.5-flash "quick answer"
 ai-pipe -m google/gemini-1.5-pro "summarize this document"
 ai-pipe -m google/gemini-1.5-flash "translate to Spanish"
 ```
+
+#### Slicing files
+
+For `google/` and `vertex/` models, `-f` sends these files natively instead of adding their text to the prompt:
+
+- **Documents:** `.pdf`, `.docx`, `.doc`, `.dotx`, `.odt`, `.pptx`, `.ppt`, `.odp`
+- **Spreadsheets:** `.xlsx`, `.xls`, `.ods`
+- **Audio:** `.mp3`, `.wav`, `.aiff`, `.aif`, `.aac`, `.m4a`, `.ogg`, `.opus`, `.flac`
+- **Video:** `.mp4`, `.mpeg`, `.mpg`, `.mov`, `.avi`, `.flv`, `.webm`, `.wmv`, `.3gp`
+
+These flags select what Gemini processes and bills. They need Gemini 3 or later.
+
+| Flag | Applies to | Values |
+|---|---|---|
+| `--page-range` | Documents | Pages counted from 1: `3-7`, `3`, `3-`, `-7` |
+| `--sheet` | Spreadsheets | Sheet position counted from 1. All sheets by default |
+| `--cells` | Spreadsheets | `B5` or `A1:H50` |
+| `--time-range` | Audio, video | Seconds or `[h:]mm:ss`: `90-165`, `1:30-2:45`, `1:30-`, `-2:45` |
+| `--fps` | Video | Above 0 and up to 24 |
+| `--resolution` | Documents, spreadsheets, video, `--image` | `low`, `medium`, `high`, `ultra-high` |
+| `--layers` | Documents | `page-image`, `page-text` |
+| | Spreadsheets | `data`, `formulas`, `visual` |
+| | Video | `frames`, `audio`, `transcript` |
+
+```bash
+ai-pipe -m google/gemini-4-neon -f report.pdf --page-range 3-7 --resolution high "summarize the chart"
+```
+
+- A flag applies to every attached file of a matching type. It is an error if no attached file matches.
+- `--resolution` affects a spreadsheet only when `--layers` includes `visual`. Not every model accepts `ultra-high` for every file type.
+- Files are sent inside the request, so the provider's inline size limit applies.
+- Sessions save the names of these files, not their contents. Attach a file again to ask more about it.
+- `--chat`, `--diff`, and `--chain` do not support slicing.
 
 ### Perplexity
 
@@ -358,6 +410,8 @@ ai-pipe -m vertex/gemini-2.5-pro "via vertex"
 ```
 
 **Note:** The project and location form uses Google Cloud authentication, which may also require `gcloud auth` or a service account.
+
+Vertex models also read PDF, Office, audio, and video files natively. See [Slicing files](#slicing-files).
 
 ### Hugging Face
 

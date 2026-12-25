@@ -21,6 +21,13 @@ Prompt words are joined with spaces. If no prompt is given and no stdin is avail
 | `--role <name>` | `-r` | string | | Load a role file from `roles/<name>.md` in the config directory and apply its content as the system prompt. Ignored if `--system` is also provided. |
 | `--file <path>` | `-f` | string | | Include file contents in the prompt. Repeatable for multiple files. |
 | `--image <path>` | `-i` | string | | Include an image in the prompt for vision models. Repeatable. |
+| `--page-range <range>` | | string | | Pages of attached documents, counted from 1: `3-7`, `3`, `3-`, or `-7`. [Google and Vertex only](providers.md#slicing-files). |
+| `--sheet <n>` | | string | | Sheet of attached spreadsheets, counted from 1. Google and Vertex only. |
+| `--cells <range>` | | string | | Cell or range of attached spreadsheets, such as `B5` or `A1:H50`. Google and Vertex only. |
+| `--time-range <range>` | | string | | Part of attached audio or video, in seconds or `[h:]mm:ss`: `90-165`, `1:30-2:45`, `1:30-`, or `-2:45`. Google and Vertex only. |
+| `--fps <n>` | | string | | Frames per second to sample from attached video, above 0 and up to 24. Google and Vertex only. |
+| `--resolution <level>` | | string | | `low`, `medium`, `high`, or `ultra-high` for attached documents, spreadsheets, video, and images. Google and Vertex only. |
+| `--layers <list>` | | string | | Comma-separated content layers to read. Google and Vertex only. |
 
 ### Model & Provider
 
@@ -194,7 +201,7 @@ When `--json` / `-j` is used, the response is a JSON object written to stdout:
 When multiple input sources are used, the final prompt is assembled in this order:
 
 1. **Argument text** -- the `[prompt...]` positional arguments, joined with spaces
-2. **File contents** -- each `--file` path, formatted as `# <path>\n```\n<content>\n````
+2. **File contents** -- each `--file` path, formatted as `# <path>\n```\n<content>\n````. For `google/` and `vertex/` models, PDF, Office, audio, and video files are attached natively instead
 3. **stdin** -- the full piped input, trimmed
 
 All parts are joined with double newlines.

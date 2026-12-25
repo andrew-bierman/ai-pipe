@@ -7,7 +7,7 @@ import { deepinfra } from "@ai-sdk/deepinfra";
 import { deepseek } from "@ai-sdk/deepseek";
 import { fireworks } from "@ai-sdk/fireworks";
 import { gateway } from "@ai-sdk/gateway";
-import { google } from "@ai-sdk/google";
+import { createGoogleGenerativeAI, google } from "@ai-sdk/google";
 import { createVertex } from "@ai-sdk/google-vertex";
 import { groq } from "@ai-sdk/groq";
 import { createHuggingFace } from "@ai-sdk/huggingface";
@@ -592,6 +592,7 @@ export function formatCredentialSets(
  *
  * @param modelString - A string in "provider/model-id" format (e.g., "openai/gpt-4o").
  * @param customProviders - Optional custom provider configurations from user config.
+ * @param fetch - Optional fetch for `google` and `vertex` requests.
  * @returns An AI SDK LanguageModel ready for use with `generateText`/`streamText`.
  * @throws {UnknownProviderError} If the provider is not built-in or configured in `customProviders`.
  * @throws {MissingProviderEnvError} If required environment variables for the provider are missing.
@@ -599,6 +600,7 @@ export function formatCredentialSets(
 export function resolveModel(
   modelString: string,
   customProviders?: CustomProviders,
+  fetch?: typeof globalThis.fetch,
 ) {
   const { provider, modelId, fullId } = parseModel(modelString);
   const custom = getCustomEndpoint(provider, customProviders);
@@ -648,6 +650,18 @@ export function resolveModel(
         : "";
     const message = `Missing required environment variable(s): ${missingVars.join(", ")}.\nSet them with:\n  ${exportCmds}${apiKeysHint}${setsHint}${profileHint}`;
     throw new MissingProviderEnvError(missingVars, message);
+  }
+
+  if (fetch) {
+    if (result.data === "google") {
+      return createGoogleGenerativeAI({ fetch }).languageModel(modelId);
+    }
+    if (result.data === "vertex") {
+      return createVertex({ fetch }).languageModel(modelId);
+    }
+    throw new ProviderResolutionError(
+      `Provider "${provider}" does not support a custom fetch.`,
+    );
   }
 
   return registry.languageModel(fullId as `${ProviderId}/${string}`);

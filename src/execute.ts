@@ -1,5 +1,6 @@
 import {
   APICallError,
+  type FilePart,
   generateText,
   type ImagePart,
   type LanguageModel,
@@ -222,6 +223,30 @@ function attachImagesToUserMessage(
   return messages;
 }
 
+/**
+ * Add native files to the last user message, without changing `messages`.
+ * Session history is saved from that array and must not keep the file bytes:
+ * later turns would send the whole file again, without its slicing.
+ */
+function withFileParts(
+  messages: ModelMessage[],
+  files: FilePart[] | undefined,
+): ModelMessage[] {
+  if (!files?.length) return messages;
+  const index = messages.findLastIndex(({ role }) => role === "user");
+  const message = messages[index];
+  if (message?.role !== "user")
+    return [...messages, { role: "user", content: files }];
+  const { content } = message;
+  const parts =
+    typeof content !== "string"
+      ? content
+      : content
+        ? [{ type: "text" as const, text: content }]
+        : [];
+  return messages.with(index, { ...message, content: [...parts, ...files] });
+}
+
 /** Parameters for the executePrompt helper */
 export interface ExecutePromptParams {
   model: LanguageModel;
@@ -231,6 +256,8 @@ export interface ExecutePromptParams {
   system?: string;
   /** Images to attach to the current user message */
   images?: { url: string }[];
+  /** Files to send natively with the current user message. Never saved. */
+  files?: FilePart[];
   temperature: number | undefined;
   maxOutputTokens: number | undefined;
   stream: boolean;
@@ -381,6 +408,7 @@ export async function executePrompt(
     prompt,
     system,
     images,
+    files,
     temperature,
     maxOutputTokens,
     stream,
@@ -440,9 +468,12 @@ export async function executePrompt(
   };
   const effectiveMessages: ModelMessage[] | undefined =
     messages !== undefined
-      ? attachImagesToUserMessage(messages, images)
-      : images?.length
-        ? [{ role: "user", content: buildUserContent(prompt ?? "", images) }]
+      ? withFileParts(attachImagesToUserMessage(messages, images), files)
+      : images?.length || files?.length
+        ? withFileParts(
+            [{ role: "user", content: buildUserContent(prompt ?? "", images) }],
+            files,
+          )
         : undefined;
   const callOptions =
     messages !== undefined

@@ -103,6 +103,10 @@ ai-pipe -m 'lmstudio/<model-id>' "write a haiku"
 # Ollama, with the model already downloaded
 ai-pipe -m ollama/llama3 "write a haiku"
 
+# Gemma 4 on Ollama, using a built-in alias (pull the model first)
+ollama pull gemma4:e4b
+ai-pipe -m gemma4-e4b "write a haiku"
+
 # Another OpenAI-compatible server, such as llama.cpp
 AI_PIPE_LOCAL_BASE_URL=http://127.0.0.1:8080/v1 \
   ai-pipe -m 'local/<model-id>' "write a haiku"
@@ -276,6 +280,20 @@ The MCP config lists servers by name. Use `command` for a local server, or `url`
 ```
 
 For a `url`, set `type` to `http` (streamable HTTP) or `sse`, which is the default. `mcpServers` also works as the top-level key. Servers with `"disabled": true` are skipped, and other unknown keys are ignored with a warning.
+
+`--mcp` also accepts the name of a built-in preset. `gemini-docs` connects to Google's public Gemini API docs server, which needs no credentials:
+
+```sh
+ai-pipe --agent --mcp gemini-docs \
+  --agent-tools gemini-docs__gemini_search_docs,gemini-docs__gemini_get_doc \
+  "How do I set a thinking budget in the Gemini API?"
+```
+
+The search queries the model writes are sent to that server. A file named `gemini-docs` in the current directory takes precedence over the preset. To combine the server with others, add it to the `servers` in your own config:
+
+```json
+"gemini-docs": { "type": "http", "url": "https://gemini-api-docs-mcp.dev" }
+```
 
 Agent mode buffers the final answer for stdout and bypasses the response cache. It supports JSON output and includes token usage, tool calls, and sources across steps. Use `--chain` for fixed sequences of prompts.
 
@@ -650,6 +668,18 @@ Unknown keys in a step are errors. The chain stops with status 1 if a step other
 
 > **Note:** Chain mode is always non-streaming. Each step needs the full output before the next step can begin.
 
+## ✂️ File Slicing (Gemini)
+
+With `google/` and `vertex/` models, `-f` sends PDF, Office, OpenDocument, audio, and video files natively. Slicing flags select the parts to process, so you pay only for those. They need Gemini 3 or later.
+
+```bash
+ai-pipe -m google/gemini-4-neon -f report.pdf --page-range 3-7 "summarize the revenue chart"
+ai-pipe -m google/gemini-4-neon -f model.xlsx --sheet 2 --cells A1:H50 --layers data,formulas "audit these formulas"
+ai-pipe -m google/gemini-4-neon -f demo.mp4 --time-range 1:30-2:45 --fps 2 --resolution low "what happens here?"
+```
+
+Each flag applies to every attached file of a matching type. See [Slicing files](docs/providers.md#slicing-files) for all values and limits.
+
 ## 🛠️ Command Options
 
 ```
@@ -674,6 +704,13 @@ Options:
   -r, --role <name>            Use a saved role from ~/.ai-pipe/roles/
   -f, --file <path>            Include file contents in prompt (repeatable)
   -i, --image <path>           Include image in prompt for vision models (repeatable)
+  --page-range <range>         Pages of attached documents (3-7, 3, 3- or -7)
+  --sheet <n>                  Sheet of attached spreadsheets, counted from 1
+  --cells <range>              Cells of attached spreadsheets (A1:H50)
+  --time-range <range>         Part of attached audio or video (90-165, 1:30-2:45)
+  --fps <n>                    Frames per second to sample from video (up to 24)
+  --resolution <level>         Media resolution (low, medium, high, ultra-high)
+  --layers <list>              Content layers to read, such as page-text or formulas
   -j, --json                   Output full JSON response object
   -F, --format <fmt>           Output format (json, yaml, csv, text)
       --agent                  Run one prompt with a bounded MCP tool loop

@@ -13,6 +13,7 @@ import { APP } from "./constants.ts";
 import { parseModelString } from "./cost.ts";
 import { formatError } from "./execute.ts";
 import { OutputFormatSchema } from "./formats.ts";
+import { SLICING_FLAGS } from "./media.ts";
 
 /** Zod schema for validating and coercing CLI options from citty. */
 export const CLIOptionsSchema = z.object({
@@ -21,6 +22,13 @@ export const CLIOptionsSchema = z.object({
   role: z.string().optional(),
   file: z.array(z.string()).optional(),
   image: z.array(z.string()).optional(),
+  pageRange: z.string().optional(),
+  sheet: z.string().optional(),
+  cells: z.string().optional(),
+  timeRange: z.string().optional(),
+  fps: z.string().optional(),
+  resolution: z.string().optional(),
+  layers: z.string().optional(),
   json: z.boolean(),
   raw: z.boolean().optional().default(false),
   schema: z.string().min(1).optional(),
@@ -306,15 +314,27 @@ const FLAG_LABELS = {
   chat: "--chat",
   chain: "--chain",
   diff: "--diff (-D)",
+  ...SLICING_FLAGS,
 } as const satisfies Partial<Record<keyof CLIOptions, string>>;
 
 type LabelledFlag = keyof typeof FLAG_LABELS;
+
+const SLICING_FLAG_NAMES = [
+  "pageRange",
+  "sheet",
+  "cells",
+  "timeRange",
+  "fps",
+  "resolution",
+  "layers",
+] as const satisfies readonly (keyof typeof SLICING_FLAGS)[];
 
 /** Flags that each mode would otherwise ignore. */
 const UNSUPPORTED_FLAGS = {
   chat: [
     "file",
     "image",
+    ...SLICING_FLAG_NAMES,
     "template",
     "session",
     "tools",
@@ -327,6 +347,7 @@ const UNSUPPORTED_FLAGS = {
   ],
   diff: [
     "image",
+    ...SLICING_FLAG_NAMES,
     "session",
     "tools",
     "plugins",
@@ -338,6 +359,7 @@ const UNSUPPORTED_FLAGS = {
   ],
   chain: [
     "image",
+    ...SLICING_FLAG_NAMES,
     "session",
     "system",
     "role",

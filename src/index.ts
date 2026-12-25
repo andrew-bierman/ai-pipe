@@ -50,7 +50,17 @@ import {
 } from "./input.ts";
 import { renderMarkdown } from "./markdown.ts";
 import { loadMCPConfig, MCPManager } from "./mcp.ts";
-import { detectLocalModels, listModels } from "./models.ts";
+import {
+  buildPartPatches,
+  createPartPatchFetch,
+  getMediaType,
+  listSlicingFlags,
+  type MediaFile,
+  type PartPatch,
+  readMediaFiles,
+  toFileParts,
+} from "./media.ts";
+import { detectLocalModels, GEMMA4_PRESETS, listModels } from "./models.ts";
 import {
   type CLIOptions,
   CLIOptionsSchema,
@@ -697,9 +707,38 @@ async function runAction(
   const argPrompt = promptArgs.length > 0 ? promptArgs.join(" ") : null;
   const stdinContent = hasStdin ? await readStdin() : null;
 
+  // Gemini reads PDFs, Office files, audio and video itself. Every other file
+  // is added to the prompt as text.
+  let readsMedia = false;
+  if (!opts.chat && !opts.diff && !opts.chain) {
+    try {
+      const target = resolveAlias(
+        config,
+        opts.model ?? config.model ?? APP.defaultModel,
+      );
+      const { provider } = parseModelString(target);
+      readsMedia =
+        (provider === "google" || provider === "vertex") &&
+        !Object.hasOwn(config.customProviders ?? {}, provider);
+      const slicingFlags = listSlicingFlags(opts);
+      if (slicingFlags.length > 0 && !readsMedia) {
+        throw new Error(
+          `${slicingFlags.join(", ")} can only be used with google/ and vertex/ models, not ${target}.`,
+        );
+      }
+    } catch (err: unknown) {
+      fail(formatError(err));
+    }
+  }
+  const isMedia = (path: string) =>
+    readsMedia && getMediaType(path) !== undefined;
+  const textPaths = opts.file?.filter((path) => !isMedia(path)) ?? [];
+
   let fileContent: string | null = null;
+  let mediaFiles: MediaFile[] = [];
   try {
-    fileContent = opts.file?.length ? await readFiles(opts.file) : null;
+    fileContent = textPaths.length ? await readFiles(textPaths) : null;
+    mediaFiles = await readMediaFiles(opts.file?.filter(isMedia) ?? []);
   } catch (err: unknown) {
     console.error(`Error: ${formatError(err)}`);
     process.exit(1);
@@ -711,6 +750,15 @@ async function runAction(
   } catch (err: unknown) {
     console.error(`Error: ${formatError(err)}`);
     process.exit(1);
+  }
+
+  let partPatches: PartPatch[] = [];
+  if (readsMedia) {
+    try {
+      partPatches = buildPartPatches(opts, mediaFiles, images);
+    } catch (err: unknown) {
+      fail(formatError(err));
+    }
   }
 
   let prompt = buildPrompt({ prompt: argPrompt, fileContent, stdinContent });
@@ -731,7 +779,13 @@ async function runAction(
     }
   }
 
-  if (!opts.chat && !opts.diff && !prompt && images.length === 0) {
+  if (
+    !opts.chat &&
+    !opts.diff &&
+    !prompt &&
+    images.length === 0 &&
+    mediaFiles.length === 0
+  ) {
     await showUsage(mainCommand);
     process.exit(0);
   }
@@ -862,7 +916,11 @@ async function runAction(
 
   const resolveMainModel = () => {
     try {
-      return resolveModel(modelString, config.customProviders);
+      return resolveModel(
+        modelString,
+        config.customProviders,
+        partPatches.length > 0 ? createPartPatchFetch(partPatches) : undefined,
+      );
     } catch (err: unknown) {
       return fail(formatError(err, modelString));
     }
@@ -949,7 +1007,8 @@ async function runAction(
           };
         }
         const models = await catalog.models;
-        return [...new Set([...aliases, ...models])]
+        const presets = Object.keys(GEMMA4_PRESETS);
+        return [...new Set([...aliases, ...models, ...presets])]
           .filter((id) => id.toLowerCase().includes(query.toLowerCase()))
           .slice(0, 60);
       },
@@ -1057,7 +1116,15 @@ async function runAction(
             messages.length === 0 ? systemPrompt : explicitSystem;
           if (newSystem)
             messages.unshift({ role: "system", content: newSystem });
-          messages.push({ role: "user", content: prompt });
+          // The files themselves are not saved, so name them in the history.
+          const attached = mediaFiles.map(({ name }) => name).join(", ");
+          messages.push({
+            role: "user",
+            content: buildPrompt({
+              prompt,
+              fileContent: attached && `[Attached: ${attached}]`,
+            }),
+          });
         }
 
         const generation = getGenerationSettings(
@@ -1084,6 +1151,7 @@ async function runAction(
               maxOutputTokens,
               generation,
               images,
+              attachments: [...mediaFiles, ...partPatches],
             })
           : null;
 
@@ -1095,6 +1163,7 @@ async function runAction(
           prompt: sessionName ? undefined : prompt,
           system: sessionName ? undefined : systemPrompt,
           images,
+          files: toFileParts(mediaFiles),
           temperature,
           maxOutputTokens,
           stream: opts.stream,
@@ -1261,6 +1330,13 @@ export const mainCommand = defineCommand({
       role: args.role,
       file: files,
       image: images,
+      pageRange: args.pageRange,
+      sheet: args.sheet,
+      cells: args.cells,
+      timeRange: args.timeRange,
+      fps: args.fps,
+      resolution: args.resolution,
+      layers: args.layers,
       json: args.json,
       raw: args.raw,
       schema: args.schema,

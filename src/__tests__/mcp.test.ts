@@ -1,9 +1,10 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   loadMCPConfig,
+  MCP_PRESETS,
   MCPConfigSchema,
   MCPManager,
   ServerConfigSchema,
@@ -268,6 +269,55 @@ describe("loadMCPConfig", () => {
       remote: { type: "http", url: "http://x", headers: { A: "b" } },
     };
     expect(await load({ mcpServers: servers })).toEqual({ servers } as never);
+  });
+
+  describe("presets", () => {
+    const geminiDocs = {
+      servers: {
+        "gemini-docs": {
+          type: "http" as const,
+          url: "https://gemini-api-docs-mcp.dev",
+        },
+      },
+    };
+
+    test("resolves gemini-docs", async () => {
+      expect(await loadMCPConfig("gemini-docs")).toEqual(geminiDocs);
+    });
+
+    test.each(Object.entries(MCP_PRESETS))("%s is valid", (_name, preset) => {
+      expect(MCPConfigSchema.parse(preset)).toEqual(preset);
+    });
+
+    test("a file with the same name wins", async () => {
+      const dir = mkdtempSync(join(tmpDir, "ai-mcp-"));
+      const cwd = process.cwd();
+      const config = { servers: { local: { command: "echo" } } };
+      try {
+        await Bun.write(join(dir, "gemini-docs"), JSON.stringify(config));
+        process.chdir(dir);
+        expect(await loadMCPConfig("gemini-docs")).toEqual(config);
+      } finally {
+        process.chdir(cwd);
+        rmSync(dir, { recursive: true });
+      }
+    });
+
+    test.each(["gemini-doc", "toString", "__proto__"])(
+      "%s is not a preset",
+      async (name) => {
+        await expect(loadMCPConfig(name)).rejects.toThrow(
+          `MCP config file not found: ${name} (available presets: gemini-docs)`,
+        );
+      },
+    );
+
+    test("returns a copy", async () => {
+      const config = await loadMCPConfig("gemini-docs");
+      Object.assign(config.servers["gemini-docs"] ?? {}, { url: "http://x" });
+      config.servers.extra = { command: "echo" };
+      expect(await loadMCPConfig("gemini-docs")).toEqual(geminiDocs);
+    });
   });
 });
 
