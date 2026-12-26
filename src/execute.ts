@@ -566,13 +566,8 @@ export async function executePrompt(
       );
     }
 
-    // Apply afterResponse plugin transform if provided
-    const responseText = afterResponseTransform
-      ? await afterResponseTransform(result.text, usage)
-      : result.text;
-    const structuredJson = structuredOutput?.serialize(responseText);
-
-    // Cache only complete answers. Failures to write are non-fatal.
+    // Cache only complete answers. Failures to write are non-fatal. Done before
+    // the plugins run, so that retrying after one fails is not paid for again.
     if (cacheKey && result.finishReason === "stop" && result.text.trim()) {
       try {
         await setCachedResponse(cacheKey, {
@@ -588,6 +583,12 @@ export async function executePrompt(
         // Cache write failure is not critical; the model response still succeeded
       }
     }
+
+    // Apply afterResponse plugin transform if provided
+    const responseText = afterResponseTransform
+      ? await afterResponseTransform(result.text, usage)
+      : result.text;
+    const structuredJson = structuredOutput?.serialize(responseText);
 
     if (structuredJson !== undefined) {
       writeOutput(`${structuredJson}\n`);

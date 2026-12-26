@@ -1,4 +1,5 @@
 #!/usr/bin/env -S bun --no-env-file --config=/dev/null
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { ToolSet } from "ai";
 import { defineCommand, renderUsage, runMain, showUsage } from "citty";
@@ -509,6 +510,34 @@ function assertPriced(modelString: string): void {
       `--budget cannot be used with ${modelString} because its price is unknown.`,
     );
   }
+}
+
+/**
+ * Reject a --config path that is a file, such as one to config.json itself.
+ * Every lookup inside it would fail as "missing" and use the defaults. A path
+ * that does not exist is fine: `config set` creates it.
+ */
+async function assertConfigDir(path: string): Promise<void> {
+  const info = await stat(path).catch(() => undefined);
+  if (info && !info.isDirectory()) {
+    fail(`--config must be a directory, but ${path} is a file.`);
+  }
+}
+
+/**
+ * Handle output that can't be written, which otherwise crashes the process.
+ *
+ * Diagnostics that nobody reads must not cost the user the answer. Requests and
+ * chat add their own stdout listener, because they have cleanup to do first.
+ */
+function handleOutputErrors(): void {
+  process.stderr.on("error", () => {});
+  process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+    if (process.stdout.listenerCount("error") > 1) return;
+    // A reader such as `head` closing the pipe is not an error.
+    if (error.code === "EPIPE") process.exit(0);
+    fail(`Could not write output: ${error.message}`);
+  });
 }
 
 /** Exit codes that shells use for a process ended by a signal. */
@@ -1290,6 +1319,7 @@ export const mainCommand = defineCommand({
     if (missingValues.length > 0) {
       fail(`Missing value for ${missingValues.join(", ")}.`);
     }
+    if (args.config !== undefined) await assertConfigDir(args.config);
     if (args.envFile !== undefined) {
       try {
         await loadEnvFile(args.envFile);
@@ -1298,8 +1328,12 @@ export const mainCommand = defineCommand({
       }
     }
 
-    // Detect subcommands before normal flag processing
-    const firstArg = promptArgs[0];
+    // Detect subcommands before normal flag processing. Words after "--" are
+    // always a prompt, even if the first one is the name of a command.
+    const separator = rawArgs.indexOf("--");
+    const isPrompt =
+      separator !== -1 && promptArgs.length === rawArgs.length - separator - 1;
+    const firstArg = isPrompt ? undefined : promptArgs[0];
     if (firstArg === "init") {
       await runInit();
       return;
@@ -1411,6 +1445,8 @@ export const mainCommand = defineCommand({
 
 // Only run CLI when executed directly (Bun), not when imported
 if (import.meta.main) {
+  handleOutputErrors();
+
   globalThis.AI_SDK_LOG_WARNINGS = ({ provider, model, warnings }) => {
     for (const warning of warnings) {
       const detail =

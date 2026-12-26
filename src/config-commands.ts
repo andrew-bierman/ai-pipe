@@ -6,8 +6,10 @@ import { z } from "zod";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { ConfigSchema } from "./config.ts";
 import { APP } from "./constants.ts";
+import { withDirectoryLock } from "./directory-lock.ts";
 import {
   acceptsConfigApiKey,
+  getProviderApiKeyEnvVars,
   PROVIDER_ENV_VARS,
   PROVIDER_OPTIONAL_ENV_VARS,
   SUPPORTED_PROVIDERS,
@@ -74,6 +76,23 @@ function ensureConfigDir(configDir: string): void {
   } catch {
     // Best effort — may fail on some platforms
   }
+}
+
+/**
+ * Read a JSON file, change it and write it back. Locked, because two commands
+ * that both read the old file would otherwise drop one of the changes.
+ */
+async function updateJsonFile(
+  path: string,
+  change: (data: Record<string, unknown>) => void,
+): Promise<void> {
+  const dir = dirname(path);
+  ensureConfigDir(dir);
+  await withDirectoryLock(dir, "config directory", async () => {
+    const data = await readJsonFile(path);
+    change(data);
+    await writeJsonFile(path, data);
+  });
 }
 
 /** Write an object to an owner-only JSON file in the config directory. */
@@ -203,9 +222,9 @@ export async function configSet(
       );
     }
     const apiKeysPath = getApiKeysPath(configDir);
-    const apiKeys = await readJsonFile(apiKeysPath);
-    apiKeys[key] = value;
-    await writeJsonFile(apiKeysPath, apiKeys);
+    await updateJsonFile(apiKeysPath, (apiKeys) => {
+      apiKeys[key] = value;
+    });
     console.log(`API key for "${key}" saved to ${apiKeysPath}`);
     return;
   }
@@ -213,20 +232,17 @@ export async function configSet(
   const keys = parseKeyPath(key);
   const coerced = coerceValue(findSettingSchema(key, keys), value);
   const configFilePath = getConfigPath(configDir);
-  const config = await readJsonFile(configFilePath);
-  setNestedValue(config, keys, coerced);
-
-  const result = ConfigSchema.safeParse(config);
-  if (!result.success) {
+  await updateJsonFile(configFilePath, (config) => {
+    setNestedValue(config, keys, coerced);
+    const result = ConfigSchema.safeParse(config);
+    if (result.success) return;
     const details = result.error.issues
       .map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.message}`)
       .join("; ");
     throw new Error(
       `Cannot set "${key}" to ${JSON.stringify(coerced)}; ${configFilePath} was not changed. ${details}`,
     );
-  }
-
-  await writeJsonFile(configFilePath, config);
+  });
   console.log(`Set "${key}" = ${JSON.stringify(coerced)} in ${configFilePath}`);
 }
 
@@ -313,10 +329,15 @@ export async function configShow(
   for (const provider of SUPPORTED_PROVIDERS) {
     const required = PROVIDER_ENV_VARS[provider];
     const optional = PROVIDER_OPTIONAL_ENV_VARS[provider] ?? [];
+    const accepted = getProviderApiKeyEnvVars(provider);
+    // A key can be set under any of its accepted names, such as AZURE_API_KEY.
+    const inUse = required.map((variable) =>
+      (accepted.includes(variable) ? accepted : [variable]).find(
+        (name) => !!process.env[name]?.trim(),
+      ),
+    );
     const envVars = [
-      ...(required.every((variable) => !!process.env[variable]?.trim())
-        ? required
-        : []),
+      ...(inUse.every((name) => name !== undefined) ? inUse : []),
       ...optional.filter((variable) => !!process.env[variable]?.trim()),
     ];
     if (envVars.length > 0) {
