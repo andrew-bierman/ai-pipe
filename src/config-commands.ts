@@ -409,7 +409,9 @@ export async function configReset(
     }
   }
 
-  await writeJsonFile(configFilePath, {});
+  await updateJsonFile(configFilePath, (config) => {
+    for (const key of Object.keys(config)) delete config[key];
+  });
   console.log(`Config reset. ${configFilePath} is now empty.`);
 }
 

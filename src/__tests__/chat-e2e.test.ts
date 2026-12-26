@@ -217,22 +217,28 @@ test(
   TIMEOUT,
 );
 
-test(
-  "SIGTERM during a piped reply exits with status 143",
-  async () => {
+test.each([
+  ["SIGTERM", 143],
+  ["SIGINT", 130],
+] as const)(
+  "%s during a piped reply ends the chat with status %d",
+  async (signal, status) => {
     reply = () => ({ text: "part", stall: true });
     const child = Bun.spawn(chatArgs(), {
       cwd: home,
       env: env(),
-      stdin: new Blob(["hi\n"]),
+      stdin: new Blob(["hi\nnext\n"]),
       stdout: "pipe",
       stderr: "pipe",
       timeout: 15_000,
+      killSignal: "SIGKILL",
     });
     const reader = child.stdout.getReader();
     expect(new TextDecoder().decode((await reader.read()).value)).toBe("part");
-    child.kill("SIGTERM");
-    expect(await child.exited).toBe(143);
+    child.kill(signal);
+    expect(await child.exited).toBe(status);
+    // The rest of the input is not sent.
+    expect(requests).toHaveLength(1);
   },
   TIMEOUT,
 );

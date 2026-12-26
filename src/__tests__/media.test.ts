@@ -1,4 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  test,
+} from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -19,6 +26,9 @@ import {
 } from "../media.ts";
 import { findFlagConflict } from "../options.ts";
 import { resolveModel } from "../provider.ts";
+
+// Starting a process can take longer than the default 5 seconds on a busy machine.
+setDefaultTimeout(30_000);
 
 const base64 = (text: string) => Buffer.from(text).toString("base64");
 

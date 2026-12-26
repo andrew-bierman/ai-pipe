@@ -6,6 +6,7 @@ import pkg from "../package.json";
 import { APPLE_MODEL_ID, hasAppleFm } from "./apple.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { APP } from "./constants.ts";
+import { withDirectoryLock } from "./directory-lock.ts";
 import { parseNumber } from "./options.ts";
 import {
   formatCredentialSets,
@@ -63,15 +64,18 @@ function isSimpleApiKeyProvider(provider: ProviderId): boolean {
 }
 
 /**
- * Read an existing JSON object file before the wizard touches it. Invalid
- * files abort setup instead of being silently overwritten.
+ * Read an existing JSON object file before the wizard touches it, or return an
+ * empty object if there is none. Invalid files abort setup instead of being
+ * silently overwritten.
  */
 async function readExistingJsonObject(
   path: string,
 ): Promise<Record<string, unknown>> {
+  const file = Bun.file(path);
+  if (!(await file.exists())) return {};
   let content: string;
   try {
-    content = await Bun.file(path).text();
+    content = await file.text();
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`Could not read config file ${path}: ${message}`);
@@ -110,20 +114,15 @@ export async function runInit(): Promise<void> {
   const configExists = await Bun.file(CONFIG_PATH).exists();
   const apiKeysExist = await Bun.file(API_KEYS_PATH).exists();
 
-  let existingConfig: Record<string, unknown> = {};
-  let existingKeys: Record<string, unknown> = {};
   try {
-    if (configExists) {
-      existingConfig = await readExistingJsonObject(CONFIG_PATH);
-    }
-    if (apiKeysExist) {
-      existingKeys = await readExistingJsonObject(API_KEYS_PATH);
-    }
+    await readExistingJsonObject(CONFIG_PATH);
+    await readExistingJsonObject(API_KEYS_PATH);
   } catch (err) {
     console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   }
 
+  let keepExisting = true;
   if (configExists || apiKeysExist) {
     const existingFiles: string[] = [];
     if (configExists) existingFiles.push("config.json");
@@ -155,6 +154,7 @@ export async function runInit(): Promise<void> {
         process.exit(0);
       }
     }
+    keepExisting = !overwrite;
   }
 
   // Step 1: Select providers
@@ -293,17 +293,6 @@ export async function runInit(): Promise<void> {
   s.start("Writing configuration files");
 
   try {
-    const config = {
-      ...existingConfig,
-      model: defaultModel,
-      temperature,
-    };
-
-    const mergedApiKeys = {
-      ...existingKeys,
-      ...apiKeys,
-    };
-
     // Ensure config directory exists with restricted permissions
     mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
     try {
@@ -312,16 +301,31 @@ export async function runInit(): Promise<void> {
       // Best effort
     }
 
-    await writeFileAtomic(CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
+    await withDirectoryLock(CONFIG_DIR, "config directory", async () => {
+      // Read again: the files can change while the questions are answered.
+      const existingConfig = keepExisting
+        ? await readExistingJsonObject(CONFIG_PATH)
+        : {};
+      const existingKeys = keepExisting
+        ? await readExistingJsonObject(API_KEYS_PATH)
+        : {};
+      const config = { ...existingConfig, model: defaultModel, temperature };
+      const mergedApiKeys = { ...existingKeys, ...apiKeys };
 
-    if (Object.keys(mergedApiKeys).length > 0) {
-      // Restrict API keys file permissions (owner read/write only)
       await writeFileAtomic(
-        API_KEYS_PATH,
-        `${JSON.stringify(mergedApiKeys, null, 2)}\n`,
-        { mode: 0o600 },
+        CONFIG_PATH,
+        `${JSON.stringify(config, null, 2)}\n`,
       );
-    }
+      // Overwriting without new keys must also clear the old ones.
+      if (apiKeysExist || Object.keys(mergedApiKeys).length > 0) {
+        // Restrict API keys file permissions (owner read/write only)
+        await writeFileAtomic(
+          API_KEYS_PATH,
+          `${JSON.stringify(mergedApiKeys, null, 2)}\n`,
+          { mode: 0o600 },
+        );
+      }
+    });
 
     s.stop("Configuration saved!");
   } catch (err) {

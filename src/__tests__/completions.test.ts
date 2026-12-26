@@ -263,6 +263,15 @@ describe("generateCompletions", () => {
       expect(result).toContain("compgen -f");
     });
 
+    test("includes file completion for --env-file flag", () => {
+      const fileCase = generateCompletions("bash")
+        .split(";;")
+        .find((branch) => branch.includes("compgen -f"));
+      expect(fileCase).toContain("--env-file");
+      expect(generateCompletions("zsh")).toMatch(/'--env-file\[.*:_files'/);
+      expect(generateCompletions("fish")).toMatch(/-l env-file .* -r -F/);
+    });
+
     test("includes directory completion for --config flag", () => {
       const result = generateCompletions("bash");
       expect(result).toContain("compgen -d");
