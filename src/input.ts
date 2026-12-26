@@ -93,6 +93,21 @@ export async function readFiles(paths: string[]): Promise<string> {
   return parts.join("\n\n");
 }
 
+/** Detect an image type from its first bytes, defaulting to PNG. */
+async function sniffImageType(file: Blob): Promise<string> {
+  const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  const startsWith = (bytes: number[], offset = 0) =>
+    bytes.every((byte, i) => head[offset + i] === byte);
+  if (startsWith([0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (startsWith([0x47, 0x49, 0x46, 0x38])) return "image/gif";
+  if (
+    startsWith([0x52, 0x49, 0x46, 0x46]) &&
+    startsWith([0x57, 0x45, 0x42, 0x50], 8)
+  )
+    return "image/webp";
+  return "image/png";
+}
+
 /**
  * Read one or more image files and return them as base64-encoded data URLs.
  *
@@ -108,7 +123,11 @@ export async function readImages(paths: string[]): Promise<{ url: string }[]> {
     label: "Image",
     fn: async (path: string) => {
       const file = Bun.file(path);
-      const mimeType = file.type || "image/png";
+      // Bun reports unknown extensions as octet-stream, never as empty.
+      const mimeType =
+        !file.type || file.type === "application/octet-stream"
+          ? await sniffImageType(file)
+          : file.type;
       const dataUrl = await loadAsDataUrl(path, mimeType);
       if (dataUrl.endsWith(",")) throw new Error(`Image is empty: ${path}`);
       return { url: dataUrl };
