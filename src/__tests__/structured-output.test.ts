@@ -147,6 +147,16 @@ test.each([
   );
 });
 
+test("keeps a number too large for a double instead of printing null", async () => {
+  const structured = await load({
+    type: "object",
+    properties: { n: { type: "number" } },
+  });
+  expect(structured.serialize('{"n": 1e999, "m": [-1e999]}')).toBe(
+    '{"n":1e999,"m":[-1e999]}',
+  );
+});
+
 test("rejects an unsupported schema dialect", async () => {
   await expect(
     load({ ...SCHEMA, $schema: "http://json-schema.org/draft-04/schema#" }),
