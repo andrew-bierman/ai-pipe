@@ -608,16 +608,20 @@ export async function executePrompt(
     }
 
     // Saved after printing, so a failed save never hides a paid answer.
-    await finishTurn({
-      session,
-      text: responseText,
-      modelText: result.text,
-      toolCalls: result.toolCalls,
-      jsonShown:
-        structuredJson !== undefined ||
-        (format ? format === "json" : json || raw),
-    });
-    printUsage();
+    try {
+      await finishTurn({
+        session,
+        text: responseText,
+        modelText: result.text,
+        toolCalls: result.toolCalls,
+        jsonShown:
+          structuredJson !== undefined ||
+          (format ? format === "json" : json || raw),
+      });
+    } finally {
+      // A failed save must not hide what the answer cost.
+      printUsage();
+    }
   } else {
     const startedAt = performance.now();
     let firstTextMs: number | undefined;
@@ -694,18 +698,21 @@ export async function executePrompt(
 
     // Checked after printing: partial text is shown but never saved.
     checkCompletion({ finishReason, rawFinishReason, streamed: true });
-    await finishTurn({
-      session,
-      text: responseText,
-      modelText: fullResponse,
-      toolCalls,
-      jsonShown: false,
-    });
-
-    if (showStats) printResponseStats({ usage, elapsedMs, firstTextMs });
-    displayCostIfEnabled({ usage, modelString, showCost });
-    warnUnenforcedBudget(usage, budget);
-    checkBudget({ usage, modelString, budget });
+    try {
+      await finishTurn({
+        session,
+        text: responseText,
+        modelText: fullResponse,
+        toolCalls,
+        jsonShown: false,
+      });
+    } finally {
+      // A failed save must not hide what the answer cost.
+      if (showStats) printResponseStats({ usage, elapsedMs, firstTextMs });
+      displayCostIfEnabled({ usage, modelString, showCost });
+      warnUnenforcedBudget(usage, budget);
+      checkBudget({ usage, modelString, budget });
+    }
   }
 }
 

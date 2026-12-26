@@ -128,6 +128,12 @@ export async function readImages(paths: string[]): Promise<{ url: string }[]> {
         !file.type || file.type === "application/octet-stream"
           ? await sniffImageType(file)
           : file.type;
+      // The SDK turns a text type into prompt text, hiding the mistake.
+      if (mimeType.startsWith("text/")) {
+        throw new Error(
+          `Not an image (${mimeType.split(";")[0]}): ${path}. Use --file to include a text file.`,
+        );
+      }
       const dataUrl = await loadAsDataUrl(path, mimeType);
       if (dataUrl.endsWith(",")) throw new Error(`Image is empty: ${path}`);
       return { url: dataUrl };
