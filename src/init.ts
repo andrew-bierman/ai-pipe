@@ -5,6 +5,7 @@ import * as p from "@clack/prompts";
 import pkg from "../package.json";
 import { APPLE_MODEL_ID, hasAppleFm } from "./apple.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
+import { parseJsonText } from "./config.ts";
 import { APP } from "./constants.ts";
 import { withDirectoryLock } from "./directory-lock.ts";
 import { parseNumber } from "./options.ts";
@@ -80,15 +81,7 @@ async function readExistingJsonObject(
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`Could not read config file ${path}: ${message}`);
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Invalid config file ${path}: JSON syntax error: ${message}`,
-    );
-  }
+  const parsed = parseJsonText(path, content);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error(`Invalid config file ${path}: expected a JSON object`);
   }
