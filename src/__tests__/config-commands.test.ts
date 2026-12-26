@@ -13,6 +13,7 @@ import {
   handleConfigCommand,
   maskApiKey,
 } from "../config-commands.ts";
+import { withDirectoryLock } from "../directory-lock.ts";
 
 const tmpDir = tmpdir();
 const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -195,6 +196,30 @@ describe("handleConfigCommand with a config directory", () => {
 });
 
 // ── configPath ──────────────────────────────────────────────────────────
+
+describe("configReset", () => {
+  test("waits for another command that is changing the config", async () => {
+    const dir = makeTmpDir();
+    const path = getConfigPath(dir);
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await Bun.write(path, '{"model":"openai/old"}');
+      let reset: Promise<void> | undefined;
+      // Like `config set`: read the file, then write it back with a change.
+      await withDirectoryLock(dir, "config directory", async () => {
+        const config = await Bun.file(path).json();
+        reset = configReset(true, dir);
+        await Bun.sleep(100);
+        await Bun.write(path, JSON.stringify({ ...config, temperature: 1 }));
+      });
+      await reset;
+      expect(await Bun.file(path).json()).toEqual({});
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("configPath", () => {
   test("returns a path containing .ai-pipe", () => {

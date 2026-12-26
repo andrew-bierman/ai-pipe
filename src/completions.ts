@@ -72,6 +72,7 @@ const COMPLETION_HINTS: Readonly<Record<string, CompletionHint>> = {
   temperature: { kind: "value", valueHint: "temp" },
   "max-output-tokens": { kind: "value", valueHint: "tokens" },
   config: { kind: "directories", valueHint: "dir" },
+  "env-file": { kind: "files", valueHint: "file" },
   session: { kind: "value", valueHint: "session" },
   completions: {
     kind: "choices",

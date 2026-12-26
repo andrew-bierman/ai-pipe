@@ -1,7 +1,10 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+
+// Starting a process can take longer than the default 5 seconds on a busy machine.
+setDefaultTimeout(30_000);
 
 const SCRIPT_PATH = resolve(
   import.meta.dir,

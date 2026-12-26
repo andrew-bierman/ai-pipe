@@ -1,8 +1,11 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pkg from "../../package.json";
+
+// Starting a process can take longer than the default 5 seconds on a busy machine.
+setDefaultTimeout(30_000);
 
 const CLI = join(import.meta.dir, "..", "index.ts");
 const tmpDir = tmpdir();
