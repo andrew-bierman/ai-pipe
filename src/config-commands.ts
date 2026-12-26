@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 
 import { writeFileAtomic } from "./atomic-write.ts";
-import { ConfigSchema } from "./config.ts";
+import { ConfigSchema, parseJsonText, validateConfigData } from "./config.ts";
 import { APP } from "./constants.ts";
 import { withDirectoryLock } from "./directory-lock.ts";
 import {
@@ -40,15 +40,7 @@ async function readJsonFile(path: string): Promise<Record<string, unknown>> {
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`Could not read config file ${path}: ${message}`);
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Invalid config file ${path}: JSON syntax error: ${message}`,
-    );
-  }
+  const parsed = parseJsonText(path, content);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error(`Invalid config file ${path}: expected a JSON object`);
   }
@@ -265,7 +257,8 @@ export function maskApiKey(key: string): string {
 export async function configShow(
   configDir: string = CONFIG_DIR,
 ): Promise<void> {
-  const config = await readJsonFile(getConfigPath(configDir));
+  const configPath = getConfigPath(configDir);
+  const config = validateConfigData(configPath, await readJsonFile(configPath));
   const apiKeys = await readJsonFile(getApiKeysPath(configDir));
 
   console.log(`\n  ai-pipe configuration\n`);
