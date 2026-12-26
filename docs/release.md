@@ -8,7 +8,7 @@ End-to-end guide for cutting, verifying, and recovering `ai-pipe` releases acros
 
 - [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) — PR and `main` push validation (`Test` and `Build` jobs)
 - [`.github/workflows/release.yml`](../.github/workflows/release.yml) — Automated release and publishing (`prepare`, `test`, `build`, `publish-npm`, `publish-github`, `create-release`)
-- [`scripts/release-version.ts`](../scripts/release-version.ts) — Stable SemVer (`X.Y.Z`) parser and version-bump comparison helper (`current`, `require-bump`, `changed`)
+- [`scripts/release-version.ts`](../scripts/release-version.ts) — Stable SemVer (`X.Y.Z`) check: `current` prints the version in `package.json`
 - [`package.json`](../package.json) — Canonical package version, binary entry points (`ai`, `ai-pipe`), and build/check scripts
 
 ### Distribution Targets
@@ -41,23 +41,16 @@ Keep these verified workflow behaviors in mind when preparing or debugging a rel
 - **Registry authentication differences**:
   - `publish-npm` uses **npm OIDC Trusted Publishing** (`permissions: id-token: write`, `actions/setup-node@v6` with `registry-url: https://registry.npmjs.org` and `package-manager-cache: false`) and runs `npm publish --access public`, skipping a version that is already on npm.
   - `publish-github` uses `GITHUB_TOKEN` (`permissions: packages: write`, `NPM_CONFIG_TOKEN: ${{ secrets.GITHUB_TOKEN }}`), rewrites the package name in-place via `bun pm pkg set name="@andrew-bierman/ai-pipe"`, and runs `bun publish --tolerate-republish --registry https://npm.pkg.github.com`.
-- **CI `require-bump` gate**: On `pull_request` to `main`, `ci.yml` checks for diffs in any of:
-  - `src/`
-  - `package.json`
-  - `bun.lock`
-  - `.github/workflows/release.yml`
-  - `scripts/release-version.ts`
-
-  If any of those paths changed, `bun scripts/release-version.ts require-bump "$BASE_SHA"` runs and fails unless `package.json` `version` is strictly higher than the base commit's version using stable `X.Y.Z` SemVer (no prerelease or build metadata).
-- **Concurrency and trigger behavior**: `release.yml` uses `concurrency: { group: ai-pipe-release, queue: max }`. On a push to `main`, `prepare` runs `bun scripts/release-version.ts changed "$BEFORE_SHA"` and exits cleanly (skipping downstream jobs) if `package.json` `version` did not increase.
+- **Version tags**: `version.yml` tags a merge to `main` once CI passed on it. A feature raises the minor number, and any other change that ships raises the patch; docs, tests and CI commits release nothing. The commit subjects decide: see the [table](https://github.com/andrew-bierman/.github#versionyml). A breaking change stops the workflow until someone sets `start` in [`.github/version.json`](../.github/version.json). `package.json` reads `0.0.0` on branches and the real number in the tag.
+- **Concurrency and trigger behavior**: `release.yml` uses `concurrency: { group: ai-pipe-release, queue: max }`. It only starts by hand, and `prepare` refuses anything but a version tag that matches `package.json`.
 
 ## 3. Pre-Release Preflight Checklist
 
-Run these checks locally from a clean `main` checkout before cutting a release:
+Run these checks locally from a clean checkout of the tag before publishing it:
 
-1. Ensure your working tree is clean on `main` and up to date with `origin/main`:
+1. Check out the tag and make sure your working tree is clean:
    ```sh
-   git status -sb
+   git fetch --tags && git switch --detach vX.Y.Z && git status -sb
    ```
 2. Install exact dependencies:
    ```sh
@@ -80,17 +73,16 @@ Run these checks locally from a clean `main` checkout before cutting a release:
 
 ## 4. Cutting a Release
 
-1. **Bump `package.json` `version`** to a higher stable SemVer (`X.Y.Z`), e.g. `1.1.12` -> `1.1.13`.
-2. **Verify `require-bump`** against `origin/main`:
+1. **Merge the change to `main`.** Once CI passes on the merge commit, `version.yml` pushes the tag `vX.Y.Z`. Nothing is published yet.
+2. **Publish the tag** when you want it on the registries:
    ```sh
-   bun scripts/release-version.ts require-bump "$(git rev-parse origin/main)"
+   gh workflow run release.yml --ref vX.Y.Z
    ```
-3. **Open a Pull Request** targeting `main` and wait for all `CI` checks (`Test` and `Build`) to turn green.
-4. **Merge to `main`**. Merging triggers `.github/workflows/release.yml` on `push` to `main`, which detects the version bump and runs the full 6-job release pipeline automatically. The GitHub Release is created only after both package registries succeed.
+   This runs the full 6-job release pipeline. The GitHub Release is created only after both package registries succeed. A tag that nobody publishes is harmless: the next one contains its changes.
 
 ## 5. Post-Release Verification
 
-After merging to `main`, verify every stage of the release:
+After the publish run, verify every stage of the release:
 
 1. **Confirm all 6 `release.yml` jobs succeeded** in GitHub Actions:
    - `prepare` (`Check release version`)
@@ -122,12 +114,8 @@ After merging to `main`, verify every stage of the release:
 
 If a release run fails partway through, inspect which job failed before retrying:
 
-- **Tag / commit alignment (`refs/tags/v<version>^{} == HEAD`)**:
-  `prepare` checks whether `refs/tags/v<version>` already exists. If it exists and points to a commit other than `HEAD`, `prepare` fails with:
-  `::error::$tag already points to another commit. Use the tagged commit to retry a release.`
-  When retrying an existing tag, run the workflow on `refs/tags/v<version>` (or ensure `HEAD` matches `refs/tags/v<version>^{}`).
-- **`workflow_dispatch` version guard (`inputs.version == package.json`)**:
-  `release.yml` supports manual `workflow_dispatch` on `main` or on the matching tag `v<version>`. If you supply the optional `version` input, it must match `package.json` (`bun scripts/release-version.ts current`), or `prepare` will fail.
+- **Tag guard**:
+  `prepare` runs only on a tag that matches `package.json`. To retry, rerun the failed jobs or start the workflow on the same tag again.
 - **GitHub Packages idempotency (`--tolerate-republish`)**:
   `publish-github` passes `--tolerate-republish` to `bun publish`, so re-running `publish-github` for a version already published to GitHub Packages succeeds cleanly.
 - **npm immutability (`registry.npmjs.org`)**:

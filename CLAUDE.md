@@ -133,5 +133,5 @@ Example: `✨ Add OpenRouter provider support`
 ## Repository CI & Workflow Conventions
 
 - **Toolchain**: Node `24.22.1` + Bun (`>=1.4.4`). Install dependencies with `bun install --frozen-lockfile` and verify changes with `bun run typecheck`, `bun run lint:check` (Biome), and `bun test`.
-- **Version-bump gate**: PRs modifying `src/`, `package.json`, `bun.lock`, `.github/workflows/release.yml`, or `scripts/release-version.ts` must bump `package.json` (`bun scripts/release-version.ts require-bump "$BASE_SHA"`). Docs-only PRs (such as `ROADMAP.md` and `CLAUDE.md`) are exempt.
+- **Versions**: never edit `version` in `package.json`; it reads `0.0.0` on branches. A merge to `main` that contains a fix or a feature is tagged with the next version. A person starts the publish. See [docs/release.md](docs/release.md).
 - **Branching**: Always branch PRs from `origin/main` rather than local `main` in Gas City rig checkouts so `.beads/` and `.gc/` state stay untouched and recent upstream commits are included.
