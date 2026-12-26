@@ -477,6 +477,43 @@ describe("CLI config errors", () => {
     expect(stderr).not.toContain("Missing required environment variable");
     expect(stderr).not.toContain("openai/gpt-4o");
   });
+
+  test("config show reports malformed config.json path and syntax position", async () => {
+    const dir = makeTmpDir();
+    const configPath = join(dir, "config.json");
+    await Bun.write(configPath, '{"model": "openai/gpt-4o",}');
+
+    const { stdout, stderr, exitCode } = await runCLI([
+      "-c",
+      dir,
+      "config",
+      "show",
+    ]);
+
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain(configPath);
+    expect(stderr).toContain("JSON syntax error");
+    expect(stderr).toMatch(/line \d+, column \d+/);
+  });
+
+  test("config show rejects schema-invalid config.json naming path and field", async () => {
+    const dir = makeTmpDir();
+    const configPath = join(dir, "config.json");
+    await Bun.write(configPath, JSON.stringify({ temperature: 5 }));
+
+    const { stdout, stderr, exitCode } = await runCLI([
+      "-c",
+      dir,
+      "config",
+      "show",
+    ]);
+
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain(configPath);
+    expect(stderr).toContain("temperature");
+  });
 });
 
 // ── Roles ───────────────────────────────────────────────────────────────
