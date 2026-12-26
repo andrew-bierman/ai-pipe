@@ -25,6 +25,11 @@ describe("compareVersions", () => {
     expect(compareVersions("1.0.0", "1.0.0")).toBe(false);
   });
 
+  test("a prerelease is older than its release", () => {
+    expect(compareVersions("1.0.0-beta.1", "1.0.0")).toBe(true);
+    expect(compareVersions("1.0.0", "1.0.0-beta.1")).toBe(false);
+  });
+
   test("1.0.0 < 1.1.0 returns true", () => {
     expect(compareVersions("1.0.0", "1.1.0")).toBe(true);
   });
@@ -57,6 +62,13 @@ describe("shouldCheckForUpdates", () => {
     const checkPath = join(tmpDir, ".update-check");
     const oldTimestamp = Date.now() - 25 * 60 * 60 * 1000; // 25 hours ago
     await Bun.write(checkPath, String(oldTimestamp));
+    expect(await shouldCheckForUpdates(checkPath)).toBe(true);
+  });
+
+  test("returns true when the timestamp is in the future", async () => {
+    // A clock set back after a check would otherwise stop checks for good.
+    const checkPath = join(tmpDir, ".update-check");
+    await Bun.write(checkPath, String(Date.now() + 365 * 24 * 60 * 60 * 1000));
     expect(await shouldCheckForUpdates(checkPath)).toBe(true);
   });
 

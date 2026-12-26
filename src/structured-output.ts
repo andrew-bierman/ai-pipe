@@ -26,7 +26,7 @@ function compileSchema(definition: object) {
   );
 }
 
-/** Rewrite JSON compactly, keeping integers that a double would round. */
+/** Rewrite JSON compactly, keeping numbers that do not fit in a double. */
 function compactJson(text: string): string {
   // Not in TypeScript's library types yet.
   const { parse, rawJSON } = JSON as unknown as {
@@ -42,7 +42,9 @@ function compactJson(text: string): string {
   };
   return JSON.stringify(
     parse(text, (_key, value, { source }) =>
-      Number.isInteger(value) && !Number.isSafeInteger(value)
+      value === Infinity ||
+      value === -Infinity ||
+      (Number.isInteger(value) && !Number.isSafeInteger(value))
         ? rawJSON(source)
         : value,
     ),
@@ -74,7 +76,12 @@ export async function loadStructuredOutput(path: string) {
   const validate = compileSchema(definition);
   const schema = definition as Parameters<typeof jsonSchema>[0];
   return {
-    output: Output.object({ schema: jsonSchema(schema) }),
+    output: {
+      ...Output.object({ schema: jsonSchema(schema) }),
+      // The SDK would throw on invalid JSON, which loses the token usage and
+      // skips afterResponse plugins. `serialize` validates the final text.
+      parseCompleteOutput: async ({ text }: { text: string }) => text,
+    },
     instruction: `Return only a JSON object matching this JSON Schema:\n${JSON.stringify(schema)}`,
     serialize(text: string): string {
       let value: unknown;

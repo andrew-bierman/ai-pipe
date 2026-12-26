@@ -550,65 +550,64 @@ export async function executePrompt(
       if (!agent) warnUnenforcedBudget(usage, budget);
       checkBudget({ usage, modelString, budget });
     };
-    checkCompletion(result);
-    // Some providers report "stop" along with tool calls. The loop only ends
-    // on a step with local tool calls when it reached a limit.
-    if (
-      agent &&
-      (result.finishReason === "tool-calls" ||
-        result.toolCalls.some((call) => !call.providerExecuted))
-    ) {
-      printUsage();
-      throw new Error(
-        overBudget
-          ? "Agent stopped before producing a final answer because it reached the budget."
-          : "Agent stopped before producing a final answer. Check the configured tools and step limit.",
-      );
-    }
-
-    // Cache only complete answers. Failures to write are non-fatal. Done before
-    // the plugins run, so that retrying after one fails is not paid for again.
-    if (cacheKey && result.finishReason === "stop" && result.text.trim()) {
-      try {
-        await setCachedResponse(cacheKey, {
-          text: result.text,
-          usage: result.usage,
-          finishReason: result.finishReason,
-          model: modelString,
-          sources: result.sources,
-          reasoningText: result.reasoningText,
-          providerMetadata: result.providerMetadata,
-        });
-      } catch {
-        // Cache write failure is not critical; the model response still succeeded
-      }
-    }
-
-    // Apply afterResponse plugin transform if provided
-    const responseText = afterResponseTransform
-      ? await afterResponseTransform(result.text, usage)
-      : result.text;
-    const structuredJson = structuredOutput?.serialize(responseText);
-
-    if (structuredJson !== undefined) {
-      writeOutput(`${structuredJson}\n`);
-    } else {
-      printResponse(
-        {
-          text: result.text,
-          usage,
-          finishReason: result.finishReason,
-          reasoningText: result.reasoningText,
-          providerMetadata: result.providerMetadata,
-          response: result.response,
-          ...collectSteps(agent ? result.steps : [result]),
-        },
-        { text: responseText, modelString, json, raw, format, markdown },
-      );
-    }
-
-    // Saved after printing, so a failed save never hides a paid answer.
     try {
+      checkCompletion(result);
+      // Some providers report "stop" along with tool calls. The loop only ends
+      // on a step with local tool calls when it reached a limit.
+      if (
+        agent &&
+        (result.finishReason === "tool-calls" ||
+          result.toolCalls.some((call) => !call.providerExecuted))
+      ) {
+        throw new Error(
+          overBudget
+            ? "Agent stopped before producing a final answer because it reached the budget."
+            : "Agent stopped before producing a final answer. Check the configured tools and step limit.",
+        );
+      }
+
+      // Cache only complete answers. Failures to write are non-fatal. Done before
+      // the plugins run, so that retrying after one fails is not paid for again.
+      if (cacheKey && result.finishReason === "stop" && result.text.trim()) {
+        try {
+          await setCachedResponse(cacheKey, {
+            text: result.text,
+            usage: result.usage,
+            finishReason: result.finishReason,
+            model: modelString,
+            sources: result.sources,
+            reasoningText: result.reasoningText,
+            providerMetadata: result.providerMetadata,
+          });
+        } catch {
+          // Cache write failure is not critical; the model response still succeeded
+        }
+      }
+
+      // Apply afterResponse plugin transform if provided
+      const responseText = afterResponseTransform
+        ? await afterResponseTransform(result.text, usage)
+        : result.text;
+      const structuredJson = structuredOutput?.serialize(responseText);
+
+      if (structuredJson !== undefined) {
+        writeOutput(`${structuredJson}\n`);
+      } else {
+        printResponse(
+          {
+            text: result.text,
+            usage,
+            finishReason: result.finishReason,
+            reasoningText: result.reasoningText,
+            providerMetadata: result.providerMetadata,
+            response: result.response,
+            ...collectSteps(agent ? result.steps : [result]),
+          },
+          { text: responseText, modelString, json, raw, format, markdown },
+        );
+      }
+
+      // Saved after printing, so a failed save never hides a paid answer.
       await finishTurn({
         session,
         text: responseText,
@@ -619,7 +618,7 @@ export async function executePrompt(
           (format ? format === "json" : json || raw),
       });
     } finally {
-      // A failed save must not hide what the answer cost.
+      // The request was paid for, even if the answer is rejected or not saved.
       printUsage();
     }
   } else {
@@ -683,22 +682,22 @@ export async function executePrompt(
       }
       throw error;
     });
-    const sourcesText = formatSourcesText(sources ?? []);
-    const responseText = afterResponseTransform
-      ? await afterResponseTransform(fullResponse, usage)
-      : fullResponse;
-
-    if (markdown) {
-      writeMarkdown(responseText, sourcesText);
-    } else if (shouldBuffer) {
-      writeOutput(`${responseText}${sourcesText}\n`);
-    } else {
-      writeOutput(`${sourcesText}\n`);
-    }
-
-    // Checked after printing: partial text is shown but never saved.
-    checkCompletion({ finishReason, rawFinishReason, streamed: true });
     try {
+      const sourcesText = formatSourcesText(sources ?? []);
+      const responseText = afterResponseTransform
+        ? await afterResponseTransform(fullResponse, usage)
+        : fullResponse;
+
+      if (markdown) {
+        writeMarkdown(responseText, sourcesText);
+      } else if (shouldBuffer) {
+        writeOutput(`${responseText}${sourcesText}\n`);
+      } else {
+        writeOutput(`${sourcesText}\n`);
+      }
+
+      // Checked after printing: partial text is shown but never saved.
+      checkCompletion({ finishReason, rawFinishReason, streamed: true });
       await finishTurn({
         session,
         text: responseText,
@@ -707,7 +706,7 @@ export async function executePrompt(
         jsonShown: false,
       });
     } finally {
-      // A failed save must not hide what the answer cost.
+      // The request was paid for, even if the answer is rejected or not saved.
       if (showStats) printResponseStats({ usage, elapsedMs, firstTextMs });
       displayCostIfEnabled({ usage, modelString, showCost });
       warnUnenforcedBudget(usage, budget);
