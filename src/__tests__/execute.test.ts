@@ -354,3 +354,23 @@ test("formatError drops query strings from provider messages", () => {
     "API returned 400: Bad request to https://api.example.com/v1/m now",
   );
 });
+
+describe("a turn that cannot be saved", () => {
+  test("still reports the cost and stats of the paid answer", async () => {
+    const result = await run([step([text("paid answer")], "stop", 1000)], {
+      showCost: true,
+      showStats: true,
+      session: {
+        name: "s",
+        messages: [{ role: "user", content: "go" }],
+        saveHistory: async () => {
+          throw new Error("Session changed by another process.");
+        },
+      },
+    });
+    expect(String(result.error)).toContain("changed by another process");
+    expect(result.stdout).toContain("paid answer");
+    expect(result.stderr).toContain("Stats:");
+    expect(result.stderr).toContain("Cost:");
+  });
+});

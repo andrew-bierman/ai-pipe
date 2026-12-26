@@ -832,6 +832,12 @@ async function runAction(
     images.length === 0 &&
     mediaFiles.length === 0
   ) {
+    // Help text would be taken for the answer by whatever reads stdout.
+    if (hasStdin) {
+      fail(
+        'No prompt: stdin was empty and none was given. Run "ai-pipe --help" for usage.',
+      );
+    }
     await showUsage(mainCommand);
     process.exit(0);
   }

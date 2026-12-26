@@ -465,6 +465,16 @@ describe("CLI: stdin handling", () => {
     expect(exitCode).toBe(1);
   });
 
+  test("blank piped stdin without a prompt is an error, not help text", async () => {
+    const { stdout, stderr, exitCode } = await runCLI([], {
+      stdin: "  \n\n",
+      env: CLEAN_ENV,
+    });
+    expect(stderr).toContain("No prompt");
+    expect(stdout).not.toContain("USAGE");
+    expect(exitCode).toBe(1);
+  });
+
   test("combines stdin with arg prompt", async () => {
     const { stderr, exitCode } = await runCLI(["review this"], {
       stdin: "const x = 1;",

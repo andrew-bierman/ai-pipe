@@ -78,6 +78,13 @@ describe("reading attachments", () => {
     await expect(readMediaFiles([folder])).rejects.toThrow("File not found");
   });
 
+  test("a text file given as an image is rejected, not sent as text", async () => {
+    const notes = await write("notes.txt", "meeting notes");
+    await expect(readImages([notes])).rejects.toThrow(
+      `Not an image (text/plain): ${notes}. Use --file to include a text file.`,
+    );
+  });
+
   test("an empty image is rejected", async () => {
     const empty = await write("empty.png", "");
     await expect(readImages([empty])).rejects.toThrow(
