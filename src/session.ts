@@ -1,11 +1,11 @@
-import { Database } from "bun:sqlite";
-import { chmod, mkdir, readdir, unlink } from "node:fs/promises";
+import { chmod, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { ModelMessage } from "ai";
 import { z } from "zod";
 
 import { writeFileAtomic } from "./atomic-write.ts";
 import { APP } from "./constants.ts";
+import { withDirectoryLock } from "./directory-lock.ts";
 
 const HOME_DIR = Bun.env.HOME ?? Bun.env.USERPROFILE ?? "";
 const HISTORY_DIR = join(HOME_DIR, APP.configDirName, "history");
@@ -144,43 +144,8 @@ async function writeSessionFile(path: string, content: string): Promise<void> {
   await chmod(HISTORY_DIR, 0o700).catch(() => {});
 }
 
-const LOCK_TIMEOUT_MS = 5_000;
-
-/**
- * Run a check and the write that depends on it while no other process does the
- * same. SQLite holds an operating system lock, so a crash cannot leave a stale
- * one behind. The database itself stays empty.
- */
-async function withHistoryLock<T>(action: () => Promise<T>): Promise<T> {
-  let lock: Database | undefined;
-  try {
-    await mkdir(HISTORY_DIR, { recursive: true, mode: 0o700 });
-    lock = new Database(join(HISTORY_DIR, ".lock"), { create: true });
-  } catch {
-    // The write itself reports a directory that is not writable.
-  }
-  try {
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
-    while (lock) {
-      try {
-        lock.run("BEGIN IMMEDIATE");
-        break;
-      } catch (err) {
-        // Some network file systems have no locks. Saving must still work there.
-        if ((err as { code?: string }).code !== "SQLITE_BUSY") break;
-        if (Date.now() >= deadline) {
-          throw new Error(
-            "Another process is blocking the session history. Nothing was saved.",
-          );
-        }
-        await Bun.sleep(5);
-      }
-    }
-    return await action();
-  } finally {
-    lock?.close();
-  }
-}
+const withHistoryLock = <T>(action: () => Promise<T>): Promise<T> =>
+  withDirectoryLock(HISTORY_DIR, "session history", action);
 
 /** A session loaded for one request. */
 export interface OpenSession {
