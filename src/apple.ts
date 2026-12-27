@@ -91,7 +91,17 @@ export function appleResponseRequest(options: LanguageModelV3CallOptions): {
 
 /** Settings fm cannot honor but that do not prevent a response. */
 export function appleWarnings(
-  options: Pick<LanguageModelV3CallOptions, "maxOutputTokens" | "temperature">,
+  options: Pick<
+    LanguageModelV3CallOptions,
+    | "maxOutputTokens"
+    | "temperature"
+    | "topP"
+    | "topK"
+    | "presencePenalty"
+    | "frequencyPenalty"
+    | "stopSequences"
+    | "seed"
+  >,
 ): SharedV3Warning[] {
   const warnings: SharedV3Warning[] = [];
   if (options.temperature !== undefined && options.temperature !== 0) {
@@ -99,6 +109,22 @@ export function appleWarnings(
   }
   if (options.maxOutputTokens !== undefined) {
     warnings.push({ type: "unsupported", feature: "maxOutputTokens" });
+  }
+  // fm takes none of the other sampling settings, so a configured value would
+  // otherwise be dropped without a word.
+  for (const feature of [
+    "topP",
+    "topK",
+    "presencePenalty",
+    "frequencyPenalty",
+    "seed",
+  ] as const) {
+    if (options[feature] !== undefined) {
+      warnings.push({ type: "unsupported", feature });
+    }
+  }
+  if (options.stopSequences?.length) {
+    warnings.push({ type: "unsupported", feature: "stopSequences" });
   }
   return warnings;
 }

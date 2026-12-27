@@ -67,6 +67,27 @@ test("warns about settings fm ignores instead of failing the request", () => {
   expect(appleWarnings({ temperature: 0 })).toEqual([]);
 });
 
+test("warns about every sampling setting fm cannot honor", () => {
+  expect(
+    appleWarnings({
+      topP: 0.9,
+      topK: 40,
+      presencePenalty: 0.1,
+      frequencyPenalty: 0.2,
+      seed: 0,
+      stopSequences: ["END"],
+    }).map((warning) => (warning as { feature: string }).feature),
+  ).toEqual([
+    "topP",
+    "topK",
+    "presencePenalty",
+    "frequencyPenalty",
+    "seed",
+    "stopSequences",
+  ]);
+  expect(appleWarnings({ stopSequences: [] })).toEqual([]);
+});
+
 test("Apple discovery and model resolution share the built-in binary requirement", async () => {
   if (hasAppleFm()) {
     expect(await listModels("apple", {})).toEqual(["apple/on-device"]);

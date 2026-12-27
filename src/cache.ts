@@ -129,8 +129,10 @@ export async function getCachedResponse(
 
     const entry = result.data;
 
-    // Check TTL expiration
-    if (Date.now() - entry.timestamp >= ttlMs) {
+    // Check TTL expiration. A negative age means the clock was set back since
+    // the entry was written, and it would otherwise stay fresh until then.
+    const age = Date.now() - entry.timestamp;
+    if (age < 0 || age >= ttlMs) {
       return null;
     }
 
