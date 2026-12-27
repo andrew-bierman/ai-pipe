@@ -220,6 +220,23 @@ describe("getCachedResponse", () => {
     const result = await getCachedResponse("nonexistent-key-12345");
     expect(result).toBeNull();
   });
+
+  test("ignores an entry written in the future, as after a clock change", async () => {
+    const key = `test-future-${Date.now()}`;
+    await setCachedResponse(key, {
+      text: "answer",
+      usage: {},
+      finishReason: "stop",
+      model: "openai/gpt-4o",
+    });
+    const path = join(getCacheDir(), `${key}.json`);
+    const entry = await Bun.file(path).json();
+    await Bun.write(
+      path,
+      JSON.stringify({ ...entry, timestamp: Date.now() + 60_000 }),
+    );
+    expect(await getCachedResponse(key)).toBeNull();
+  });
 });
 
 // ── setCachedResponse + getCachedResponse roundtrip ──────────────────
