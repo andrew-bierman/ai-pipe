@@ -131,6 +131,17 @@ export async function startChat(options: ChatOptions): Promise<void> {
     close();
   }
 
+  function onSigint() {
+    // Someone typing can cancel one reply. Piped prompts have nobody to decide
+    // about the next one, so Ctrl+C ends the whole run, as without --chat.
+    if (process.stdin.isTTY) {
+      interrupt();
+      return;
+    }
+    process.exitCode = 130;
+    close();
+  }
+
   // Not removed on exit: a broken pipe can be reported after the last write.
   function onStdoutError(error: NodeJS.ErrnoException) {
     if (outputFailed) return;
@@ -162,7 +173,7 @@ export async function startChat(options: ChatOptions): Promise<void> {
       }
     };
   }
-  process.on("SIGINT", interrupt);
+  process.on("SIGINT", onSigint);
   process.on("SIGTERM", terminate);
   process.stdout.on("error", onStdoutError);
   try {
@@ -371,7 +382,7 @@ export async function startChat(options: ChatOptions): Promise<void> {
     }
   } finally {
     globalThis.AI_SDK_LOG_WARNINGS = warningLogger;
-    process.off("SIGINT", interrupt);
+    process.off("SIGINT", onSigint);
     process.off("SIGTERM", terminate);
     close();
     if (options.showCost && totalCost > 0) {

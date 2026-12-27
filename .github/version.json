@@ -1,6 +1,6 @@
 {
   "kind": "package",
-  "start": "1.6.3",
+  "start": "1.6.8",
   "files": [
     { "file": "package.json", "match": "^  \"version\": \"([^\"]+)\",$" }
   ]

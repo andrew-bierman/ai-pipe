@@ -254,3 +254,141 @@ test(
   },
   TIMEOUT,
 );
+
+describe("a paid answer that is then rejected", () => {
+  const usage = { input_tokens: 1000, output_tokens: 500, total_tokens: 1500 };
+  const COST = "Cost: $0.0025 (1,000 in) + $0.0050 (500 out) = $0.0075";
+
+  /** An OpenAI Responses API answer with usage, cut off by the token limit. */
+  const paidAnswer = (text: string, truncated = false) => ({
+    ...openaiAnswer(false, text),
+    usage,
+    ...(truncated
+      ? { incomplete_details: { reason: "max_output_tokens" } }
+      : {}),
+  });
+
+  beforeEach(async () => {
+    await Bun.write(
+      join(home, "schema.json"),
+      JSON.stringify({
+        type: "object",
+        properties: { n: { type: "number" } },
+        required: ["n"],
+      }),
+    );
+    await Bun.write(join(home, "plugins.json"), '[{"path":"./plugin.ts"}]');
+  });
+
+  const writePlugin = (afterResponse: string) =>
+    Bun.write(
+      join(home, "plugin.ts"),
+      `export default { name: "p", afterResponse: ${afterResponse} };`,
+    );
+
+  test.each([
+    ["does not match the schema", '{"n":"x"}', "at /n (must be number)"],
+    ["is not JSON", "nope", "Error: Model output is not valid JSON."],
+  ])(
+    "--schema shows the cost of an answer that %s",
+    async (_name, text, message) => {
+      reply = () => paidAnswer(text);
+      const result = await runCli(
+        ["--schema", "schema.json", "--cost", "--stats", "hi"],
+        "openai/gpt-4o",
+      );
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain(message);
+      expect(result.stderr).toContain(COST);
+      expect(result.stderr).toContain("500 output tokens");
+      expect(result.exitCode).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "--schema says that the token limit cut the JSON off",
+    async () => {
+      reply = () => paidAnswer('{"n":', true);
+      const result = await runCli(
+        ["--schema", "schema.json", "hi"],
+        "openai/gpt-4o",
+      );
+      expect(result.stderr).toContain("cut off at the output token limit");
+      expect(result.stderr).toContain("Model output is not valid JSON.");
+      expect(result.exitCode).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "--schema validates the text that afterResponse plugins return",
+    async () => {
+      await writePlugin('({ text }) => text.replace(/^```json|```$/g, "")');
+      reply = () => paidAnswer('```json\n{"n":1}\n```');
+      const result = await runCli(
+        ["--schema", "schema.json", "-P", "plugins.json", "hi"],
+        "openai/gpt-4o",
+      );
+      expect(result).toEqual({ stdout: '{"n":1}\n', stderr: "", exitCode: 0 });
+    },
+    TIMEOUT,
+  );
+
+  test.each([["streamed"], ["buffered"]])(
+    "the cost is shown when a plugin fails (%s)",
+    async (mode) => {
+      await writePlugin('() => { throw new Error("boom"); }');
+      reply = (stream) =>
+        stream
+          ? (openaiAnswer(true, "answer") as object[]).with(-1, {
+              type: "response.completed",
+              response: { usage },
+            })
+          : paidAnswer("answer");
+      const result = await runCli(
+        [
+          ...(mode === "buffered" ? ["--no-stream"] : []),
+          "-P",
+          "plugins.json",
+          "--cost",
+          "hi",
+        ],
+        "openai/gpt-4o",
+      );
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("failed in afterResponse: boom");
+      expect(result.stderr.split(COST)).toHaveLength(2);
+      expect(result.exitCode).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test.each([["streamed"], ["buffered"]])(
+    "the token usage is shown when the provider reports an error (%s)",
+    async (mode) => {
+      const counts = { prompt_tokens: 7, completion_tokens: 3 };
+      reply = (stream) => {
+        if (stream) {
+          return chunks("part").with(-1, {
+            ...base,
+            choices: [{ index: 0, delta: {}, finish_reason: "error" }],
+            usage: counts,
+          } as never);
+        }
+        const answer = completion("part", counts);
+        for (const choice of answer.choices) choice.finish_reason = "error";
+        return answer;
+      };
+      const result = await runCli([
+        ...(mode === "buffered" ? ["--no-stream"] : []),
+        "--stats",
+        "hi",
+      ]);
+      expect(result.stderr).toContain("The provider reported an error");
+      expect(result.stderr).toContain("7 input tokens · 3 output tokens");
+      expect(result.exitCode).toBe(1);
+    },
+    TIMEOUT,
+  );
+});

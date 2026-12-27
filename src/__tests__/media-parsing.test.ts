@@ -78,11 +78,48 @@ describe("reading attachments", () => {
     await expect(readMediaFiles([folder])).rejects.toThrow("File not found");
   });
 
+  test("a text file given as an image is rejected, not sent as text", async () => {
+    const notes = await write("notes.txt", "meeting notes");
+    await expect(readImages([notes])).rejects.toThrow(
+      `Not an image (text/plain): ${notes}. Use --file to include a text file.`,
+    );
+  });
+
   test("an empty image is rejected", async () => {
     const empty = await write("empty.png", "");
     await expect(readImages([empty])).rejects.toThrow(
       `Image is empty: ${empty}`,
     );
+  });
+});
+
+describe("image type detection", () => {
+  const signatures: [string, number[], string][] = [
+    ["jpeg", [0xff, 0xd8, 0xff, 0xe0, 0, 0x10], "image/jpeg"],
+    ["png", [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], "image/png"],
+    ["gif", [0x47, 0x49, 0x46, 0x38, 0x39, 0x61], "image/gif"],
+    [
+      "webp",
+      [0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4, 0x57, 0x45, 0x42, 0x50],
+      "image/webp",
+    ],
+  ];
+
+  test.each(signatures)(
+    "a %s without a known extension is sent with its real type",
+    async (name, bytes, mime) => {
+      const path = join(dir, `no-extension-${name}`);
+      await Bun.write(path, new Uint8Array(bytes));
+      const [image] = await readImages([path]);
+      expect(image?.url.startsWith(`data:${mime};base64,`)).toBe(true);
+    },
+  );
+
+  test("an unrecognised file without a known extension falls back to png", async () => {
+    const path = join(dir, "mystery.bin");
+    await Bun.write(path, new Uint8Array([1, 2, 3, 4]));
+    const [image] = await readImages([path]);
+    expect(image?.url.startsWith("data:image/png;base64,")).toBe(true);
   });
 });
 

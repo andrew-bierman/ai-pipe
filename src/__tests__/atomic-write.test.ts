@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -31,6 +40,21 @@ describe("writeFileAtomic", () => {
 
     expect(await Bun.file(target).text()).toBe("new");
     expect(await readdir(tempDir)).toEqual(["file.json"]);
+  });
+
+  test("creates the missing file that a symlink points to", async () => {
+    // As with dotfiles: the directory is a link too, and the file link is
+    // relative to where that directory really is.
+    await mkdir(join(tempDir, "dotfiles", "app"), { recursive: true });
+    await symlink(join(tempDir, "dotfiles", "app"), join(tempDir, "config"));
+    const link = join(tempDir, "config", "file.json");
+    await symlink("../real.json", link);
+    await writeFileAtomic(link, "data");
+
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+    expect(await Bun.file(join(tempDir, "dotfiles", "real.json")).text()).toBe(
+      "data",
+    );
   });
 
   test("cleans up the temp file and preserves the target when rename fails", async () => {

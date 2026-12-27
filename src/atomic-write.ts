@@ -1,12 +1,13 @@
 import {
   chmod,
   mkdir,
+  readlink,
   realpath,
   rename,
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 /** Leaves room for the temp suffix in a 255-byte filename. */
 const MAX_TEMP_BASE_LENGTH = 200;
@@ -20,6 +21,19 @@ export interface AtomicWriteOptions {
   dirMode?: number;
 }
 
+/** Follow symlinks to the file to write, which does not have to exist yet. */
+async function resolveTarget(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (err) {
+    // Other failures, such as a cycle of links, have no target to follow.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return path;
+  }
+  const link = await readlink(path).catch(() => undefined);
+  if (link === undefined) return path;
+  return resolveTarget(resolve(await realpath(dirname(path)), link));
+}
+
 /**
  * Write a text file atomically by writing to a sibling temporary file and
  * renaming it into place. A failed write never truncates or replaces the
@@ -30,7 +44,7 @@ export async function writeFileAtomic(
   data: string,
   options?: AtomicWriteOptions,
 ): Promise<void> {
-  const target = await realpath(filePath).catch(() => filePath);
+  const target = await resolveTarget(filePath);
   const dir = dirname(target);
   await mkdir(dir, {
     recursive: true,

@@ -1,6 +1,13 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import {
+  afterAll,
+  describe,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import {
   ConfigSchema,
@@ -12,13 +19,67 @@ import {
   resolveAlias,
 } from "../config.ts";
 
-const tmpDir = tmpdir();
+// Starting a CLI process can take longer than the default 5 seconds on a busy machine.
+setDefaultTimeout(30_000);
+
 const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const cacheDir = join(userInfo().homedir || homedir(), ".cache");
+const tmpDir = join(cacheDir, `ai-pipe-config-tests-${uid()}`);
+mkdirSync(tmpDir, { recursive: true });
+
+afterAll(() => {
+  rmSync(tmpDir, { recursive: true, force: true });
+});
 
 function makeTmpDir(): string {
   const dir = join(tmpDir, `ai-cfg-${uid()}`);
   mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+const CLI = join(import.meta.dir, "..", "index.ts");
+
+const CLEAN_ENV = {
+  OPENAI_API_KEY: "",
+  ANTHROPIC_API_KEY: "",
+  GOOGLE_GENERATIVE_AI_API_KEY: "",
+  PERPLEXITY_API_KEY: "",
+  XAI_API_KEY: "",
+  MISTRAL_API_KEY: "",
+  GROQ_API_KEY: "",
+  DEEPSEEK_API_KEY: "",
+  COHERE_API_KEY: "",
+  OPENROUTER_API_KEY: "",
+  AZURE_AI_API_KEY: "",
+  TOGETHERAI_API_KEY: "",
+  AWS_ACCESS_KEY_ID: "",
+  AWS_SECRET_ACCESS_KEY: "",
+  GOOGLE_VERTEX_PROJECT: "",
+  GOOGLE_VERTEX_LOCATION: "",
+  OLLAMA_HOST: "",
+  HF_TOKEN: "",
+};
+
+async function runCLI(
+  args: string[],
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const proc = Bun.spawn(["bun", CLI, ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      USERPROFILE: tmpDir,
+      ...CLEAN_ENV,
+    },
+  });
+
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+
+  return { stdout, stderr, exitCode: await proc.exited };
 }
 
 async function captureConfigError(dir: string): Promise<Error> {
@@ -221,6 +282,9 @@ describe("loadConfig", () => {
 
     const err = await captureConfigError(dir);
     expect(err.message).toContain(configPath);
+    expect(err.message).toContain("JSON syntax error");
+    expect(err.message).toMatch(/line \d+, column \d+/);
+    expect(err.message).toContain("Property name must be a string literal");
   });
 
   test("throws on malformed JSON in apiKeys.json naming the file path", async () => {
@@ -376,6 +440,79 @@ describe("loadConfig", () => {
   test("uses default directory when none specified", async () => {
     const config = await loadConfig(undefined);
     expect(config).toBeDefined();
+  });
+});
+
+describe("CLI config errors", () => {
+  test("fails on malformed config.json without falling back to defaults", async () => {
+    const dir = makeTmpDir();
+    const configPath = join(dir, "config.json");
+    await Bun.write(
+      configPath,
+      '{\n  "model": "anthropic/claude-sonnet-4-5",\n}',
+    );
+
+    const { stdout, stderr, exitCode } = await runCLI(["-c", dir, "hello"]);
+
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain(configPath);
+    expect(stderr).toContain("JSON syntax error");
+    expect(stderr).toMatch(/line \d+, column \d+/);
+    expect(stderr).not.toContain("Missing required environment variable");
+    expect(stderr).not.toContain("openai/gpt-4o");
+  });
+
+  test("fails on schema-invalid config.json without falling back to defaults", async () => {
+    const dir = makeTmpDir();
+    const configPath = join(dir, "config.json");
+    await Bun.write(configPath, JSON.stringify({ temperature: 5 }));
+
+    const { stdout, stderr, exitCode } = await runCLI(["-c", dir, "hello"]);
+
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain(configPath);
+    expect(stderr).toContain("temperature");
+    expect(stderr).not.toContain("Missing required environment variable");
+    expect(stderr).not.toContain("openai/gpt-4o");
+  });
+
+  test("config show reports malformed config.json path and syntax position", async () => {
+    const dir = makeTmpDir();
+    const configPath = join(dir, "config.json");
+    await Bun.write(configPath, '{"model": "openai/gpt-4o",}');
+
+    const { stdout, stderr, exitCode } = await runCLI([
+      "-c",
+      dir,
+      "config",
+      "show",
+    ]);
+
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain(configPath);
+    expect(stderr).toContain("JSON syntax error");
+    expect(stderr).toMatch(/line \d+, column \d+/);
+  });
+
+  test("config show rejects schema-invalid config.json naming path and field", async () => {
+    const dir = makeTmpDir();
+    const configPath = join(dir, "config.json");
+    await Bun.write(configPath, JSON.stringify({ temperature: 5 }));
+
+    const { stdout, stderr, exitCode } = await runCLI([
+      "-c",
+      dir,
+      "config",
+      "show",
+    ]);
+
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain(configPath);
+    expect(stderr).toContain("temperature");
   });
 });
 

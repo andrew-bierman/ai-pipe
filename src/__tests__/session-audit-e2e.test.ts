@@ -189,3 +189,23 @@ test(
   },
   TIMEOUT,
 );
+
+test.each([
+  ["delete", ["delete", "my", "chat"]],
+  ["export", ["export", "my", "chat"]],
+  ["import", ["import", "other", "my.json", "chat"]],
+])(
+  "session %s rejects extra words instead of using part of the name",
+  async (_action, args) => {
+    const saved = '[{"role":"user","content":"hi"}]';
+    await Bun.write(join(history, "my.json"), saved);
+    await Bun.write(join(home, "my.json"), saved);
+    const result = await runCli(["session", ...args]);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("Unexpected argument: chat.");
+    expect(result.exitCode).toBe(1);
+    expect(await Bun.file(join(history, "my.json")).text()).toBe(saved);
+    expect(await Bun.file(join(history, "other.json")).exists()).toBe(false);
+  },
+  TIMEOUT,
+);

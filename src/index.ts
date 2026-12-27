@@ -200,6 +200,14 @@ async function handleSessionCommand(
   options: SessionCommandOptions = {},
 ): Promise<void> {
   const subcommand = args[0];
+  // `session delete my chat` must not delete the session "my".
+  const rejectExtraArgs = (expected: number) => {
+    const extra = args.slice(expected);
+    if (extra.length === 0) return;
+    fail(
+      `Unexpected argument${extra.length === 1 ? "" : "s"}: ${extra.join(" ")}. Quote a name that contains spaces.`,
+    );
+  };
 
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
     console.log(`Usage: ai-pipe session <command>
@@ -234,6 +242,7 @@ Commands:
       );
       process.exit(1);
     }
+    rejectExtraArgs(2);
     const name = sanitizeSessionName(rawName);
     const format = resolveSessionExportFormat(
       options.format,
@@ -272,6 +281,7 @@ Commands:
       );
       process.exit(1);
     }
+    rejectExtraArgs(3);
     const name = sanitizeSessionName(rawName);
     // Read from file argument or stdin
     let content: string;
@@ -313,6 +323,7 @@ Commands:
       );
       process.exit(1);
     }
+    rejectExtraArgs(2);
     const name = sanitizeSessionName(rawName);
     try {
       await deleteSession(name);
@@ -468,7 +479,8 @@ export function formatModelDiagnostics({
 
 /**
  * Copy keys from apiKeys.json into process.env, where the SDKs read them.
- * Variables that are already set win, unless they are blank.
+ * Variables that are already set win, unless they are blank. Blank keys are
+ * skipped, because they count as missing.
  *
  * @returns The variables that were filled in.
  */
@@ -476,7 +488,7 @@ export function injectApiKeys(config: Config): Set<string> {
   const injected = new Set<string>();
   for (const [provider, key] of Object.entries(config.apiKeys ?? {})) {
     const providerId = ProviderIdSchema.safeParse(provider);
-    if (!providerId.success) continue;
+    if (!providerId.success || !key.trim()) continue;
     const keyVar = getProviderConfigEnvVar(providerId.data);
     const accepted = getProviderApiKeyEnvVars(providerId.data);
     if (keyVar && !accepted.some((envVar) => process.env[envVar]?.trim())) {
@@ -832,6 +844,12 @@ async function runAction(
     images.length === 0 &&
     mediaFiles.length === 0
   ) {
+    // Help text would be taken for the answer by whatever reads stdout.
+    if (hasStdin) {
+      fail(
+        'No prompt: stdin was empty and none was given. Run "ai-pipe --help" for usage.',
+      );
+    }
     await showUsage(mainCommand);
     process.exit(0);
   }

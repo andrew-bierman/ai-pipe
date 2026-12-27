@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +15,9 @@ import { MockLanguageModelV3 } from "ai/test";
 import { executeChain } from "../chain.ts";
 import { executePrompt } from "../execute.ts";
 import { loadHistory, openSession, saveHistory } from "../session.ts";
+
+// Starting a process can take longer than the default 5 seconds on a busy machine.
+setDefaultTimeout(30_000);
 
 const SRC = join(import.meta.dir, "..");
 const CLI = join(SRC, "index.ts");

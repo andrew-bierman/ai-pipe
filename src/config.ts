@@ -430,7 +430,13 @@ function formatJsonSyntaxError(
   return `Invalid config file ${path}: JSON syntax error at position ${index + 1} (line ${line}, column ${column}): ${issue.message}`;
 }
 
-function parseConfigText(path: string, text: string): unknown {
+/**
+ * Parse JSON text, reporting the file path and syntax position on failure.
+ *
+ * Shared by config readers so every malformed config file fails with the
+ * same diagnostic, including the line and column of the first bad token.
+ */
+export function parseJsonText(path: string, text: string): unknown {
   try {
     return JSON.parse(text);
   } catch (err: unknown) {
@@ -443,6 +449,26 @@ function parseConfigText(path: string, text: string): unknown {
       `Invalid config file ${path}: JSON syntax error: ${message}`,
     );
   }
+}
+
+/**
+ * Validate parsed `config.json` data against ConfigSchema.
+ *
+ * @throws If any field is invalid; the error names the file path and every
+ * invalid field.
+ */
+export function validateConfigData(path: string, data: unknown): Config {
+  const parsed = ConfigSchema.safeParse(data);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .map((issue) => {
+        const field = issue.path.length > 0 ? issue.path.join(".") : "(root)";
+        return `${field}: ${issue.message}`;
+      })
+      .join("; ");
+    throw new Error(`Invalid config file ${path}: ${details}`);
+  }
+  return parsed.data;
 }
 
 /**
@@ -484,19 +510,10 @@ export async function loadConfig(configDir?: string): Promise<Config> {
       const message = err instanceof Error ? err.message : String(err);
       throw new Error(`Could not read config file ${configPath}: ${message}`);
     }
-    const parsed = ConfigSchema.safeParse(
-      parseConfigText(configPath, configText),
+    configData = validateConfigData(
+      configPath,
+      parseJsonText(configPath, configText),
     );
-    if (!parsed.success) {
-      const details = parsed.error.issues
-        .map((issue) => {
-          const field = issue.path.length > 0 ? issue.path.join(".") : "(root)";
-          return `${field}: ${issue.message}`;
-        })
-        .join("; ");
-      throw new Error(`Invalid config file ${configPath}: ${details}`);
-    }
-    configData = parsed.data;
   }
 
   let keys: Record<string, string> | null = null;
@@ -509,7 +526,7 @@ export async function loadConfig(configDir?: string): Promise<Config> {
       throw new Error(`Could not read config file ${apiKeysPath}: ${message}`);
     }
     const parsedKeys = ApiKeysSchema.safeParse(
-      parseConfigText(apiKeysPath, apiKeysText),
+      parseJsonText(apiKeysPath, apiKeysText),
     );
     if (!parsedKeys.success) {
       const details = parsedKeys.error.issues

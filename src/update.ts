@@ -9,7 +9,7 @@ const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 /**
  * Compare two semver strings. Returns true if latest > current.
- * Strips prerelease/build metadata, then splits on dots and compares each segment numerically.
+ * Ignores build metadata and prerelease tags except to rank a prerelease before its release, then splits on dots and compares each segment numerically.
  */
 export function compareVersions(current: string, latest: string): boolean {
   const strip = (v: string) => v.replace(/[-+].*$/, "");
@@ -26,7 +26,8 @@ export function compareVersions(current: string, latest: string): boolean {
     if (l < c) return false;
   }
 
-  return false;
+  // Equal numbers: a prerelease comes before the release it leads up to.
+  return /^[^+]*-/.test(current) && !/^[^+]*-/.test(latest);
 }
 
 /**
@@ -45,7 +46,9 @@ export async function shouldCheckForUpdates(
 
     if (Number.isNaN(lastCheck)) return true;
 
-    return Date.now() - lastCheck >= CHECK_INTERVAL_MS;
+    const elapsed = Date.now() - lastCheck;
+    // A negative age means the clock was set back since the last check.
+    return elapsed < 0 || elapsed >= CHECK_INTERVAL_MS;
   } catch {
     return false;
   }

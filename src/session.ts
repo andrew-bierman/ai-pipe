@@ -322,12 +322,14 @@ export async function importSession(
  */
 export async function deleteSession(sessionName: string): Promise<void> {
   const path = getHistoryPath(sessionName);
-  const file = Bun.file(path);
-  if (!(await file.exists())) {
-    await noticeLegacySession(sessionName);
-    throw new Error(`Session "${sessionName}" not found`);
-  }
-  await unlink(path);
+  // Locked, because a turn being saved would otherwise bring the file back.
+  await withHistoryLock(async () => {
+    if (!(await Bun.file(path).exists())) {
+      await noticeLegacySession(sessionName);
+      throw new Error(`Session "${sessionName}" not found`);
+    }
+    await unlink(path);
+  });
 }
 
 /**

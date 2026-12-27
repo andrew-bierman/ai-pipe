@@ -1589,3 +1589,16 @@ test("injectApiKeys replaces a blank environment value", () => {
     else process.env.GROQ_API_KEY = saved;
   }
 });
+
+test("injectApiKeys ignores a blank key, so it is not reported as set", () => {
+  const saved = process.env.GROQ_API_KEY;
+  delete process.env.GROQ_API_KEY;
+  try {
+    const injected = injectApiKeys({ apiKeys: { groq: " " } });
+    expect([...injected]).toEqual([]);
+    expect(process.env.GROQ_API_KEY).toBeUndefined();
+  } finally {
+    if (saved === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = saved;
+  }
+});

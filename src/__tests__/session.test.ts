@@ -3,6 +3,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { withDirectoryLock } from "../directory-lock.ts";
 import {
   deleteSession,
   exportSessionJson,
@@ -269,6 +270,22 @@ describe("importSession", () => {
 // ── deleteSession ─────────────────────────────────────────────────────
 
 describe("deleteSession", () => {
+  test("waits for a turn that is being saved", async () => {
+    const session = `delete-lock-${Date.now()}`;
+    const dir = join(process.env.HOME ?? "", ".ai-pipe", "history");
+    const path = join(dir, `${session}.json`);
+    await Bun.write(path, "[]");
+    let deleted: Promise<void> | undefined;
+    // Like saving a turn: check the file, then replace it.
+    await withDirectoryLock(dir, "session history", async () => {
+      deleted = deleteSession(session);
+      await Bun.sleep(100);
+      await Bun.write(path, "[]");
+    });
+    await deleted;
+    expect(await Bun.file(path).exists()).toBe(false);
+  });
+
   test("throws for non-existent session", async () => {
     await expect(deleteSession(`nonexistent-${Date.now()}`)).rejects.toThrow(
       "not found",
