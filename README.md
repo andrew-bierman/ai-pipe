@@ -777,13 +777,13 @@ bun run typecheck     # TypeScript type checking
 
 ## 🚀 Releasing
 
-Include at least a patch bump in any PR that changes shipped code.
+Nobody edits a version number. When a merge to `main` contains a fix or a feature and CI passes, GitHub Actions tags the next version. Publishing the tag to npm, GitHub Packages and GitHub Releases is a separate step that a person starts:
 
 ```sh
-bun pm version patch --no-git-tag-version
+gh workflow run release.yml --ref vX.Y.Z
 ```
 
-Use `minor` or `major` when appropriate. When a higher version lands on `main`, GitHub Actions tests it, tags the merge commit, and publishes the release binaries and packages. For a retry, re-run the failed jobs or dispatch the Release workflow on `main` or the matching version tag.
+See the [release runbook](docs/release.md).
 
 ## 🗺️ Roadmap
 
