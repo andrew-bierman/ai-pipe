@@ -16,6 +16,8 @@ import {
   clearCache,
   getCacheDir,
   getCachedResponse,
+  getCacheStats,
+  pruneExpiredCache,
   setCacheDir,
   setCachedResponse,
 } from "../cache.ts";
@@ -173,6 +175,45 @@ describe("buildCacheKey", () => {
     });
     expect(oneImage).not.toBe(withoutImages);
     expect(forward).not.toBe(reversed);
+  });
+
+  test("canonicalizes nested generation and attachment objects", () => {
+    const generation = {
+      providerOptions: { openai: { seed: 1, temperature: 0.5 } },
+      timeout: { totalMs: 1000, stepMs: 500 },
+    };
+    const attachments = [
+      { type: "file", metadata: { name: "a.txt", size: 3 } },
+    ];
+    const forward = buildCacheKey({ ...baseParams, generation, attachments });
+    const reordered = buildCacheKey({
+      ...baseParams,
+      generation: {
+        timeout: { stepMs: 500, totalMs: 1000 },
+        providerOptions: { openai: { temperature: 0.5, seed: 1 } },
+      },
+      attachments: [{ metadata: { size: 3, name: "a.txt" }, type: "file" }],
+    });
+    expect(forward).toBe(reordered);
+    expect(forward).not.toBe(
+      buildCacheKey({
+        ...baseParams,
+        generation: { ...generation, timeout: { totalMs: 2000 } },
+        attachments,
+      }),
+    );
+    expect(forward).not.toBe(
+      buildCacheKey({
+        ...baseParams,
+        generation,
+        attachments: [{ type: "file", metadata: { name: "a.txt", size: 4 } }],
+      }),
+    );
+    expect(
+      buildCacheKey({ ...baseParams, attachments: [{ layers: ["a", "b"] }] }),
+    ).not.toBe(
+      buildCacheKey({ ...baseParams, attachments: [{ layers: ["b", "a"] }] }),
+    );
   });
 });
 
@@ -356,6 +397,105 @@ describe("cache files", () => {
     expect(stale.some((path) => existsSync(path))).toBe(false);
     expect(existsSync(unrelated)).toBe(true);
     expect((await getCachedResponse("fresh"))?.text).toBe("private");
+  });
+});
+
+describe("pruneExpiredCache", () => {
+  test("removes expired, future-dated and corrupt entries but keeps fresh ones", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ai-pipe-cache-prune-"));
+    const previous = getCacheDir();
+    setCacheDir(dir);
+    try {
+      const response = {
+        text: "fresh",
+        usage: {},
+        finishReason: "stop",
+        model: "test/model",
+      };
+      await setCachedResponse("fresh", response);
+      const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+      await Bun.write(
+        join(dir, "expired.json"),
+        JSON.stringify({ ...response, timestamp: twoHoursAgo }),
+      );
+      await Bun.write(
+        join(dir, "future.json"),
+        JSON.stringify({ ...response, timestamp: Date.now() + 60_000 }),
+      );
+      await Bun.write(join(dir, "corrupt.json"), "{not json");
+      await Bun.write(join(dir, "invalid.json"), JSON.stringify({ text: 1 }));
+
+      expect(await pruneExpiredCache()).toBe(4);
+      expect(
+        ["expired.json", "future.json", "corrupt.json", "invalid.json"].some(
+          (name) => existsSync(join(dir, name)),
+        ),
+      ).toBe(false);
+      expect(await getCachedResponse("fresh")).not.toBeNull();
+    } finally {
+      setCacheDir(previous);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ── getCacheStats ───────────────────────────────────────────────────
+
+describe("getCacheStats", () => {
+  test("reports live, expired, corrupt, temp and byte counts without deleting", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ai-pipe-cache-stats-"));
+    const previous = getCacheDir();
+    setCacheDir(dir);
+    try {
+      const response = {
+        text: "fresh",
+        usage: {},
+        finishReason: "stop",
+        model: "test/model",
+      };
+      await setCachedResponse("fresh", response);
+      await Bun.write(
+        join(dir, "expired.json"),
+        JSON.stringify({
+          ...response,
+          timestamp: Date.now() - 2 * 60 * 60 * 1000,
+        }),
+      );
+      await Bun.write(
+        join(dir, "future.json"),
+        JSON.stringify({ ...response, timestamp: Date.now() + 60_000 }),
+      );
+      await Bun.write(join(dir, "corrupt.json"), "not json");
+      await Bun.write(join(dir, "leftover.json.tmp-1-2-3"), "partial");
+      await Bun.write(join(dir, "notes.txt"), "ignore me");
+
+      const stats = await getCacheStats();
+
+      expect(stats.entries).toBe(1);
+      expect(stats.expired).toBe(2);
+      expect(stats.corrupt).toBe(1);
+      expect(stats.tempFiles).toBe(1);
+      expect(stats.sizeBytes).toBeGreaterThan(0);
+      for (const name of [
+        "expired.json",
+        "corrupt.json",
+        "leftover.json.tmp-1-2-3",
+        "notes.txt",
+      ]) {
+        expect(existsSync(join(dir, name))).toBe(true);
+      }
+      setCacheDir(join(dir, "missing-subdir"));
+      expect(await getCacheStats()).toEqual({
+        entries: 0,
+        expired: 0,
+        corrupt: 0,
+        tempFiles: 0,
+        sizeBytes: 0,
+      });
+    } finally {
+      setCacheDir(previous);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

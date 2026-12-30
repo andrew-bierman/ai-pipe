@@ -61,6 +61,41 @@ export interface CacheKeyParams {
   attachments?: readonly unknown[];
 }
 
+/** Sort object keys recursively so equivalent JSON-like values serialize alike. */
+function canonicalizeValue(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) {
+    throw new TypeError("Converting circular structure to JSON");
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const items = value.map((item) => canonicalizeValue(item, seen));
+    seen.delete(value);
+    return items;
+  }
+  const record = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    const item = record[key];
+    if (
+      item !== undefined &&
+      typeof item !== "function" &&
+      typeof item !== "symbol"
+    ) {
+      sorted[key] = canonicalizeValue(item, seen);
+    }
+  }
+  seen.delete(value);
+  return sorted;
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(canonicalizeValue(value));
+}
+
 /** Hash ordered image data URLs so cache keys differ by image content. */
 function hashImages(images: CacheKeyParams["images"]): string | undefined {
   if (!images || images.length === 0) return undefined;
@@ -68,7 +103,7 @@ function hashImages(images: CacheKeyParams["images"]): string | undefined {
     typeof image === "string" ? image : image.url,
   );
   return new Bun.CryptoHasher("sha256")
-    .update(JSON.stringify(urls))
+    .update(canonicalJson(urls))
     .digest("hex");
 }
 
@@ -95,13 +130,33 @@ export function buildCacheKey(params: CacheKeyParams): string {
     ...(params.attachments?.length
       ? {
           attachmentHash: new Bun.CryptoHasher("sha256")
-            .update(JSON.stringify(params.attachments))
+            .update(canonicalJson(params.attachments))
             .digest("hex"),
         }
       : {}),
   };
-  hasher.update(JSON.stringify(keyPayload));
+  hasher.update(canonicalJson(keyPayload));
   return hasher.digest("hex");
+}
+
+function isExpiredTimestamp(
+  timestamp: number,
+  now: number,
+  ttlMs: number,
+): boolean {
+  const age = now - timestamp;
+  // A negative age means the clock was set back since the entry was written,
+  // and it would otherwise stay fresh until then.
+  return age < 0 || age >= ttlMs;
+}
+
+async function readCachedEntry(path: string): Promise<CachedResponse | null> {
+  try {
+    const result = CachedResponseSchema.safeParse(await Bun.file(path).json());
+    return result.success ? result.data : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -112,34 +167,11 @@ export async function getCachedResponse(
   key: string,
   ttlMs: number = DEFAULT_TTL_MS,
 ): Promise<CachedResponse | null> {
-  const filePath = join(getCacheDir(), `${key}.json`);
-  const file = Bun.file(filePath);
-
-  if (!(await file.exists())) {
+  const entry = await readCachedEntry(join(getCacheDir(), `${key}.json`));
+  if (!entry || isExpiredTimestamp(entry.timestamp, Date.now(), ttlMs)) {
     return null;
   }
-
-  try {
-    const raw = await file.json();
-    const result = CachedResponseSchema.safeParse(raw);
-
-    if (!result.success) {
-      return null;
-    }
-
-    const entry = result.data;
-
-    // Check TTL expiration. A negative age means the clock was set back since
-    // the entry was written, and it would otherwise stay fresh until then.
-    const age = Date.now() - entry.timestamp;
-    if (age < 0 || age >= ttlMs) {
-      return null;
-    }
-
-    return entry;
-  } catch {
-    return null;
-  }
+  return entry;
 }
 
 /** Best-effort removal of cached files. Returns how many were deleted. */
@@ -170,15 +202,77 @@ async function removeCacheFiles(
 }
 
 /**
- * Remove cache files last written longer ago than the TTL.
+ * Remove cache entries that are expired, future-dated, or corrupt, along with
+ * stale temporary files.
  *
  * @returns The number of files removed.
  */
 export async function pruneExpiredCache(
   ttlMs: number = DEFAULT_TTL_MS,
 ): Promise<number> {
-  const cutoff = Date.now() - ttlMs;
-  return removeCacheFiles(async (path) => (await stat(path)).mtimeMs <= cutoff);
+  const now = Date.now();
+  const cutoff = now - ttlMs;
+  return removeCacheFiles(async (path) => {
+    const info = await stat(path).catch(() => null);
+    if (!info) return false;
+    if (!path.endsWith(".json")) return info.mtimeMs <= cutoff;
+    if (info.mtimeMs <= cutoff) return true;
+    const entry = await readCachedEntry(path);
+    if (!entry) return true;
+    return isExpiredTimestamp(entry.timestamp, now, ttlMs);
+  });
+}
+
+/** Read-only cache usage summary. */
+export interface CacheStats {
+  entries: number; // Valid entries within the TTL.
+  expired: number; // Readable expired or future-dated entries.
+  corrupt: number; // Unreadable, invalid JSON, or schema-invalid files.
+  tempFiles: number; // Leftover temporary files from interrupted writes.
+  sizeBytes: number; // Total bytes used by cache entries and temp files.
+}
+
+/** Inspect the cache without deleting or modifying any files. */
+export async function getCacheStats(
+  ttlMs: number = DEFAULT_TTL_MS,
+): Promise<CacheStats> {
+  const stats: CacheStats = {
+    entries: 0,
+    expired: 0,
+    corrupt: 0,
+    tempFiles: 0,
+    sizeBytes: 0,
+  };
+  const cacheDir = getCacheDir();
+  let names: string[];
+  try {
+    names = await readdir(cacheDir);
+  } catch {
+    return stats;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    if (!/\.json(\.tmp-.*)?$/.test(name)) continue;
+    const path = join(cacheDir, name);
+    try {
+      stats.sizeBytes += (await stat(path)).size;
+    } catch {
+      continue;
+    }
+    if (!name.endsWith(".json")) {
+      stats.tempFiles++;
+      continue;
+    }
+    const entry = await readCachedEntry(path);
+    if (!entry) {
+      stats.corrupt++;
+    } else if (isExpiredTimestamp(entry.timestamp, now, ttlMs)) {
+      stats.expired++;
+    } else {
+      stats.entries++;
+    }
+  }
+  return stats;
 }
 
 /**
