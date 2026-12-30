@@ -99,6 +99,43 @@ describe("formatOutput with yaml format", () => {
     expect(Bun.YAML.parse(result)).toEqual({ ...sampleData, text });
   });
 
+  test("preserves optional fields and token detail breakdowns", () => {
+    const fullData: JsonOutput = {
+      ...sampleData,
+      usage: {
+        inputTokens: 12,
+        outputTokens: 8,
+        totalTokens: 20,
+        inputTokenDetails: {
+          noCacheTokens: 10,
+          cacheReadTokens: 2,
+        },
+        outputTokenDetails: {
+          textTokens: 6,
+          reasoningTokens: 2,
+        },
+        raw: { cached: false },
+      },
+      sources: [{ url: "https://example.com", title: "Example" }],
+      reasoning: "First add the numbers.",
+      toolCalls: [
+        {
+          toolCallId: "call-1",
+          toolName: "calculate",
+          input: { a: 2, b: 2 },
+        },
+      ],
+      providerMetadata: { openai: { responseId: "resp_1" } },
+      response: {
+        id: "req-1",
+        modelId: "gpt-4o",
+        headers: { "x-request-id": "abc" },
+      },
+    };
+    const parsed = Bun.YAML.parse(formatOutput(fullData, "yaml"));
+    expect(parsed).toEqual(fullData);
+  });
+
   test("handles empty usage fields with null", () => {
     const result = formatOutput(emptyUsageData, "yaml");
     expect(result).toContain("inputTokens: null");
