@@ -66,6 +66,13 @@ function canonicalizeValue(
   value: unknown,
   seen: WeakSet<object> = new WeakSet(),
 ): unknown {
+  if (value !== null && typeof value === "object") {
+    const toJSON = (value as { toJSON?: unknown }).toJSON;
+    if (typeof toJSON === "function") {
+      const replaced = (toJSON as () => unknown).call(value);
+      if (replaced !== value) return canonicalizeValue(replaced, seen);
+    }
+  }
   if (value === null || typeof value !== "object") return value;
   if (seen.has(value)) {
     throw new TypeError("Converting circular structure to JSON");
@@ -124,7 +131,7 @@ export function buildCacheKey(params: CacheKeyParams): string {
     maxOutputTokens: params.maxOutputTokens ?? null,
     generation:
       params.generation && Object.keys(params.generation).length
-        ? params.generation
+        ? canonicalizeValue(params.generation)
         : undefined,
     ...(imageHash ? { imageHash } : {}),
     ...(params.attachments?.length
@@ -135,7 +142,9 @@ export function buildCacheKey(params: CacheKeyParams): string {
         }
       : {}),
   };
-  hasher.update(canonicalJson(keyPayload));
+  // Canonicalize nested values without reordering the top-level payload, so
+  // keys without nested options keep matching entries written before sorting.
+  hasher.update(JSON.stringify(keyPayload));
   return hasher.digest("hex");
 }
 

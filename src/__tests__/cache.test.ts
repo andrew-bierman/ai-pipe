@@ -177,6 +177,33 @@ describe("buildCacheKey", () => {
     expect(forward).not.toBe(reversed);
   });
 
+  test("keeps top-level payload order stable for existing cache entries", () => {
+    const expected = new Bun.CryptoHasher("sha256")
+      .update(
+        JSON.stringify({
+          model: baseParams.model,
+          system: baseParams.system,
+          prompt: baseParams.prompt,
+          temperature: baseParams.temperature,
+          maxOutputTokens: baseParams.maxOutputTokens,
+        }),
+      )
+      .digest("hex");
+    expect(buildCacheKey(baseParams)).toBe(expected);
+  });
+
+  test("honors toJSON when canonicalizing nested values", () => {
+    const withDate = buildCacheKey({
+      ...baseParams,
+      attachments: [{ createdAt: new Date("2025-01-01T00:00:00.000Z") }],
+    });
+    const withString = buildCacheKey({
+      ...baseParams,
+      attachments: [{ createdAt: "2025-01-01T00:00:00.000Z" }],
+    });
+    expect(withDate).toBe(withString);
+  });
+
   test("canonicalizes nested generation and attachment objects", () => {
     const generation = {
       providerOptions: { openai: { seed: 1, temperature: 0.5 } },

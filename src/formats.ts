@@ -37,16 +37,31 @@ export function formatOutput(data: JsonOutput, format: OutputFormat): string {
  */
 function toYaml(data: JsonOutput): string {
   const { inputTokens, outputTokens, totalTokens } = data.usage;
+  const usage = {
+    inputTokens: inputTokens ?? null,
+    outputTokens: outputTokens ?? null,
+    totalTokens: totalTokens ?? null,
+    ...(data.usage.inputTokenDetails !== undefined
+      ? { inputTokenDetails: data.usage.inputTokenDetails }
+      : {}),
+    ...(data.usage.outputTokenDetails !== undefined
+      ? { outputTokenDetails: data.usage.outputTokenDetails }
+      : {}),
+    ...(data.usage.raw !== undefined ? { raw: data.usage.raw } : {}),
+  };
   return Bun.YAML.stringify(
     {
       text: data.text,
       model: data.model,
-      usage: {
-        inputTokens: inputTokens ?? null,
-        outputTokens: outputTokens ?? null,
-        totalTokens: totalTokens ?? null,
-      },
+      usage,
       finishReason: data.finishReason,
+      ...(data.sources !== undefined ? { sources: data.sources } : {}),
+      ...(data.reasoning !== undefined ? { reasoning: data.reasoning } : {}),
+      ...(data.toolCalls !== undefined ? { toolCalls: data.toolCalls } : {}),
+      ...(data.providerMetadata !== undefined
+        ? { providerMetadata: data.providerMetadata }
+        : {}),
+      ...(data.response !== undefined ? { response: data.response } : {}),
     },
     null,
     2,

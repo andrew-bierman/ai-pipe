@@ -40,9 +40,14 @@ Prompt words are joined with spaces. If no prompt is given and no stdin is avail
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
 | `--json` | `-j` | boolean | `false` | Output the full JSON response object (text, model, usage, finishReason). |
+| `--raw` | | boolean | `false` | Include the raw provider response body, headers, id, model id, and reasoning in JSON output. |
+| `--schema <path>` | | string | | Validate and output compact JSON matching a JSON Schema file. Single prompts only; cannot be combined with `--json`, `--raw`, `--format`, `--markdown`, `--chat`, `--diff`, or `--chain`. |
+| `--format <fmt>` | `-F` | string | `json` with `--json` | Output format: `json`, `yaml`, `csv`, or `text`. Disables streaming. |
 | `--no-stream` | | boolean | `false` | Wait for the full response before printing. Streaming is on by default. |
 | `--markdown` | | boolean | `false` | Render the response as formatted markdown in the terminal with ANSI colors, headings, code highlighting, and other formatting via `Bun.markdown.ansi()`. |
+| `--stats` | | boolean | `false` | Print token counts, timing, and throughput to stderr for prompts, chat, chain, and `--diff`. |
 | `--cost` | | boolean | `false` | Show estimated cost of the request on stderr after the response. |
+| `--cache` / `--no-cache` | | boolean | `true` | Cache eligible non-streaming responses for one hour, or disable response caching. |
 
 ### Generation Parameters
 
@@ -50,12 +55,32 @@ Prompt words are joined with spaces. If no prompt is given and no stdin is avail
 |------|-------|------|---------|-------------|
 | `--temperature <n>` | `-t` | float | Provider default | Sampling temperature. Range: `0` to `2`. |
 | `--max-output-tokens <n>` | | integer | Provider default | Maximum number of tokens to generate. |
+| `--retries <n>` | | integer | Provider default | Number of retries on rate-limit or transient errors (`0` disables retries). |
+
+### Modes & Advanced
+
+| Flag | Short | Type | Default | Description |
+|------|-------|------|---------|-------------|
+| `--chat` | | boolean | `false` | Start interactive chat mode. Cannot be combined with prompt words, `-f`, `-T`, `-C`, `--json`, or `--format`. |
+| `--template <name>` | `-T` | string | | Apply a prompt template from `~/.ai-pipe/templates/<name>.md`. `{{input}}` is replaced with the prompt; without it, the prompt is appended. |
+| `--templates` | | boolean | `false` | List available templates from `~/.ai-pipe/templates/`. |
+| `--tools <path>` | | string | | Load tool definitions from a JSON config file. |
+| `--mcp <path>` | | string | | Path to an MCP server config JSON file, or the `gemini-docs` preset. Requires `--agent`. |
+| `--agent` | | boolean | `false` | Run a one-shot bounded tool loop using explicitly authorized MCP tools. Requires `--mcp` and `--agent-tools`. |
+| `--agent-tools <names>` | | string | | Comma-separated MCP tool names (`server__tool`) authorized to execute. Requires `--agent`. |
+| `--agent-steps <n>` | | integer | `5` | Maximum model calls in agent mode. Range: `2` to `20`. |
+| `--budget <amount>` | `-B` | number | | Dollar budget. Stops agent loops and chat when reached; single requests warn after spending. Rejected for models with unknown pricing. |
+| `--chain <path>` | | string | | Path to a chain config JSON file for sequential multi-step LLM calls. Chain mode is always non-streaming. |
+| `--verbose` | `-v` | boolean | `false` | Show config/provider diagnostics and intermediate chain outputs on stderr. |
+| `--plugins <path>` | `-P` | string | `~/.ai-pipe/plugins.json` | Load plugins from a JSON config file. An explicitly supplied file must exist; the default file is optional. |
+| `--diff <models>` | `-D` | string | | Compare comma-separated models on the same prompt (at least 2 models). |
 
 ### Sessions
 
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
 | `--session <name>` | `-C` | string | | Session name for conversation history. Messages are stored in `~/.ai-pipe/history/<name>.json`. |
+| `--force` | | boolean | `false` | Overwrite an existing session when using `session import`. |
 
 ### Configuration
 
@@ -71,10 +96,25 @@ Prompt words are joined with spaces. If no prompt is given and no stdin is avail
 | `--providers` | | boolean | `false` | List all supported providers and whether their API keys are set. |
 | `--roles` | | boolean | `false` | List available role files from `~/.ai-pipe/roles/`. |
 | `--completions <shell>` | | string | | Generate shell completions. Supported: `bash`, `zsh`, `fish`. |
+| `--no-update-check` | | boolean | `false` | Disable the post-run update version check. |
 | `--version` | `-V` | boolean | | Print the version number and exit. |
 | `--help` | `-h` | boolean | | Print the help text and exit. |
 
-Run `ai-pipe cache clear` to delete cached responses.
+## Subcommands
+
+| Command | Description |
+|---------|-------------|
+| `init` | Run the interactive setup wizard. |
+| `models [provider]` | List advertised model IDs. `--detect` probes configured and local endpoints and skips unreachable ones. |
+| `config set <key> <value>` | Set a config value in `config.json`, or save an API key to `apiKeys.json` when `<key>` is a provider name. |
+| `config show` | Show the current configuration with API keys masked. |
+| `config reset` | Reset `config.json` to defaults (API keys are not affected). |
+| `config path` | Print the config directory path. |
+| `session list` | List saved sessions. |
+| `session export <name> [--format json\|md]` | Export a session (default `json`). |
+| `session import <name> [file] [--force]` | Import a session from a file or stdin, optionally overwriting an existing one. |
+| `session delete <name>` | Delete a session. |
+| `cache clear` | Delete all cached responses. |
 
 ## Unsupported Combinations
 
@@ -175,9 +215,15 @@ When `--json` / `-j` is used, the response is a JSON object written to stdout:
 | `usage.outputTokenDetails` | object | Breakdown of output token types (optional, provider-dependent). |
 | `usage.outputTokenDetails.textTokens` | number | Standard text output tokens. |
 | `usage.outputTokenDetails.reasoningTokens` | number | Tokens used for chain-of-thought reasoning. |
+| `usage.raw` | object? | Provider-specific raw token usage data, when available. |
 | `finishReason` | string | Why generation stopped: `"stop"`, `"length"`, `"content-filter"`, etc. |
+| `sources` | array? | URL sources returned by the model: `{ url, title? }`. |
+| `reasoning` | string? | Model reasoning text when the provider returns it. |
+| `toolCalls` | array? | Tool calls made while generating the response (id, name, input, optional type/providerExecuted). |
+| `providerMetadata` | object? | Provider-specific response metadata. |
+| `response` | object? | Raw provider response id, modelId, headers, and body when `--raw` is set. |
 
-**Note:** The `inputTokenDetails` and `outputTokenDetails` fields are optional and only present when the provider returns them. Not all providers support token detail breakdowns.
+**Note:** The `inputTokenDetails` and `outputTokenDetails` fields are optional and only present when the provider returns them. Not all providers support token detail breakdowns. Optional fields such as `sources`, `reasoning`, `toolCalls`, `providerMetadata`, and `response` are included only when present. `--format yaml` preserves these fields and token detail breakdowns.
 
 ## Exit Codes
 

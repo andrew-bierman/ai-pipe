@@ -11,19 +11,37 @@ const DIALECTS: Record<string, typeof Ajv | typeof Ajv2019 | typeof Ajv2020> = {
   "json-schema.org/draft/2020-12/schema": Ajv2020,
 };
 
-function compileSchema(definition: object) {
+function normalizeDialect($schema: unknown): string {
+  return String($schema)
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/^www\./i, "")
+    .replace(/[#/]+$/g, "")
+    .toLowerCase();
+}
+
+function compileSchema(definition: object, path: string) {
   const { $schema, ...schema } = definition as { $schema?: unknown };
-  const dialect = String($schema).replace(/^https?:\/\/|#$/g, "");
-  const Validator = $schema === undefined ? Ajv : DIALECTS[dialect];
+  const Validator =
+    $schema === undefined ? Ajv : DIALECTS[normalizeDialect($schema)];
   if (!Validator) {
     throw new Error(
-      `Unsupported JSON Schema dialect ${JSON.stringify($schema)}. Use draft-07, 2019-09, or 2020-12.`,
+      `Invalid JSON Schema in ${path}: Unsupported JSON Schema dialect ${JSON.stringify($schema)}. Use draft-07, 2019-09, or 2020-12.`,
     );
   }
-  // Ajv has no built-in formats, so checking them would only print warnings.
-  return new Validator({ strict: false, validateFormats: false }).compile(
-    schema,
-  );
+  try {
+    // Ajv has no built-in formats, so checking them would only print warnings.
+    return new Validator({
+      strict: false,
+      validateFormats: false,
+      allErrors: true,
+    }).compile(schema);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid JSON Schema in ${path}: ${message}`, {
+      cause: err,
+    });
+  }
 }
 
 /** Rewrite JSON compactly, keeping numbers that do not fit in a double. */
@@ -73,7 +91,7 @@ export async function loadStructuredOutput(path: string) {
     );
   }
 
-  const validate = compileSchema(definition);
+  const validate = compileSchema(definition, path);
   const schema = definition as Parameters<typeof jsonSchema>[0];
   return {
     output: {
@@ -91,10 +109,18 @@ export async function loadStructuredOutput(path: string) {
         throw new Error("Model output is not valid JSON.");
       }
       if (!validate(value)) {
-        const issue = validate.errors?.[0];
+        const issues = validate.errors ?? [];
+        const summary = issues
+          .slice(0, 5)
+          .map(
+            (issue) =>
+              `${issue.instancePath || "/"} (${issue.message ?? "invalid"})`,
+          )
+          .join("; ");
+        const more = issues.length > 5 ? `; and ${issues.length - 5} more` : "";
         throw new Error(
-          issue
-            ? `Model output does not match the schema at ${issue.instancePath || "/"} (${issue.message}).`
+          issues.length > 0
+            ? `Model output does not match the schema at ${summary}${more}.`
             : "Model output does not match the schema.",
         );
       }

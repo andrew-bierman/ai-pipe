@@ -136,6 +136,8 @@ test.each([
   ["http://json-schema.org/draft-07/schema#", ITEMS, [1]],
   ["https://json-schema.org/draft-07/schema", ITEMS, [1]],
   ["http://json-schema.org/schema#", ITEMS, [1]],
+  ["http://www.json-schema.org/schema/", ITEMS, [1]],
+  ["https://www.json-schema.org/draft/2020-12/schema/", PREFIX_ITEMS, [1]],
   ["", ITEMS, [1]],
 ])("validates with the dialect %s", async ($schema, keywords, invalid) => {
   const structured = await load({ $schema, type: "object", ...keywords });
@@ -157,12 +159,39 @@ test("keeps a number too large for a double instead of printing null", async () 
   );
 });
 
-test("rejects an unsupported schema dialect", async () => {
+test("rejects an unsupported schema dialect with the schema path", async () => {
   await expect(
     load({ ...SCHEMA, $schema: "http://json-schema.org/draft-04/schema#" }),
   ).rejects.toThrow(
     'Unsupported JSON Schema dialect "http://json-schema.org/draft-04/schema#". Use draft-07, 2019-09, or 2020-12.',
   );
+});
+
+test("reports the schema path when a JSON Schema is invalid", async () => {
+  await expect(
+    load({ type: "object", properties: { count: { type: "not-a-type" } } }),
+  ).rejects.toThrow(/Invalid JSON Schema in .*schema\.json: /);
+});
+
+test("summarizes every validation issue in the error", async () => {
+  const structured = await load({
+    type: "object",
+    properties: {
+      count: { type: "integer" },
+      name: { type: "string" },
+    },
+    required: ["count", "name"],
+    additionalProperties: false,
+  });
+  let message = "";
+  try {
+    structured.serialize('{"count": "two", "name": 5}');
+  } catch (err: unknown) {
+    message = err instanceof Error ? err.message : String(err);
+  }
+  expect(message).toContain("does not match the schema");
+  expect(message).toContain("/count");
+  expect(message).toContain("/name");
 });
 
 test("--schema accepts a 2020-12 schema with formats without warnings", async () => {

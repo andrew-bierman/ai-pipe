@@ -8,14 +8,19 @@
 ~/.ai-pipe/
 ├── config.json          # Default settings (model, system prompt, temperature, etc.)
 ├── apiKeys.json         # API keys for providers
-├── roles/               # System prompt templates
+├── plugins.json         # Optional plugin configuration
+├── roles/               # System prompt roles
 │   ├── reviewer.md
 │   ├── writer.md
 │   └── translator.md
-└── history/             # Session conversation history
-    ├── chat.json
-    ├── work.json
-    └── project-x.json
+├── templates/           # Reusable prompt templates
+│   └── review.md
+├── history/             # Session conversation history
+│   ├── chat.json
+│   ├── work.json
+│   └── project-x.json
+└── cache/               # Cached responses (owner-only permissions, 1 hour TTL)
+    └── <sha256>.json
 ```
 
 ## config.json
@@ -29,7 +34,13 @@ Default settings that apply when CLI flags are not provided.
   "model": "anthropic/claude-sonnet-4-5",
   "system": "Be concise and direct.",
   "temperature": 0.7,
-  "maxOutputTokens": 2000
+  "maxOutputTokens": 2000,
+  "aliases": { "claude": "anthropic/claude-sonnet-4-5" },
+  "generation": { "maxRetries": 1, "timeout": { "totalMs": 60000 } },
+  "providers": { "anthropic": { "temperature": 0.3 } },
+  "customProviders": {
+    "edge": { "baseURL": "https://edge.example.com/v1", "apiKeyEnv": "EDGE_TOKEN" }
+  }
 }
 ```
 
@@ -41,6 +52,10 @@ Default settings that apply when CLI flags are not provided.
 | `system` | string | none | Default system prompt applied to every request. |
 | `temperature` | number | Provider default | Sampling temperature. Must be between `0` and `2`. |
 | `maxOutputTokens` | integer | Provider default | Maximum tokens to generate. Must be a positive integer. |
+| `aliases` | object | none | Map short names to models, other aliases, provider names, or Gemma 4 presets. Cycles are errors. |
+| `providers` | object | none | Per-provider overrides for `model`, `system`, `temperature`, `maxOutputTokens`, and `generation`. |
+| `generation` | object | none | AI SDK generation defaults: `topP`, `topK`, `presencePenalty`, `frequencyPenalty`, `stopSequences`, `seed`, `maxRetries`, `timeout`, and `providerOptions`. |
+| `customProviders` | object | none | Named OpenAI-compatible endpoints with `baseURL`, optional `apiKeyEnv`, and optional `includeUsage`. |
 
 All fields are optional. Omit any you do not want to set.
 
@@ -431,6 +446,62 @@ source ~/.zshrc
 ai-pipe --providers
 ai-pipe --roles
 ai-pipe "hello world"
+```
+
+## Custom Providers
+
+Use `customProviders` in `config.json` to name your own OpenAI-compatible endpoints. Choose a name that is not a built-in provider, set `baseURL` (including its prefix such as `/v1`), and optionally name the environment variable holding its bearer token with `apiKeyEnv`. Set `includeUsage` to `false` for servers that reject `stream_options`. Then use `provider/model` with `--model`, an alias, or the default model. See [Providers](providers.md#custom-providers) for details.
+
+```json
+{
+  "customProviders": {
+    "edge": { "baseURL": "https://edge.example.com/v1", "apiKeyEnv": "EDGE_TOKEN" }
+  },
+  "aliases": { "fast": "edge/vendor/model" }
+}
+```
+
+## Templates
+
+Prompt templates are `.md` files in `~/.ai-pipe/templates/`. Use `{{input}}` where the prompt should be inserted; if a template has no `{{input}}`, the prompt is appended after it. Select a template with `-T` / `--template` and list available templates with `--templates`. `--config` changes the templates directory.
+
+```bash
+mkdir -p ~/.ai-pipe/templates
+printf 'Review this code for bugs:\n\n{{input}}\n' > ~/.ai-pipe/templates/review.md
+ai-pipe -T review -f src/app.ts
+ai-pipe --templates
+```
+
+## Plugins
+
+Create `~/.ai-pipe/plugins.json` to load plugins automatically, or pass another file with `--plugins <path>` / `-P`. The file is a JSON array of entries with `path`, optional `enabled` (default `true`), and optional `options`. Relative paths resolve from the config file's directory. A plugin module exports `name` and optional `beforeRequest`, `afterResponse`, `init`, and `cleanup` hooks; transform hooks may return a string or nothing to keep the current value. An explicitly supplied `--plugins` file must exist, while the default file is skipped if absent.
+
+```json
+[
+  { "path": "./my-plugin.ts", "enabled": true, "options": { "tone": "concise" } }
+]
+```
+
+## Cache
+
+Eligible non-streaming responses are cached for one hour in `~/.ai-pipe/cache/`. The cache directory is created owner-only (`0o700`) and entry files are owner-only (`0o600`). Pass `--no-cache` to bypass reading and writing cached responses, or run `ai-pipe cache clear` to delete all entries. Expired, future-dated, and corrupt entries are pruned automatically.
+
+## Config Subcommands
+
+Manage `config.json` and `apiKeys.json` from the CLI. `--config <dir>` applies to these commands.
+
+| Command | Description |
+|---------|-------------|
+| `ai-pipe config show` | Print the current settings with API keys masked. |
+| `ai-pipe config set <key> <value>` | Set a dotted config key (for example `providers.anthropic.temperature`) or save a provider API key when `<key>` is a provider name. |
+| `ai-pipe config reset` | Clear `config.json` after confirmation. API keys are not affected. |
+| `ai-pipe config path` | Print the config directory path. |
+
+```bash
+ai-pipe config set model anthropic/claude-sonnet-4-5
+ai-pipe config set temperature 0.7
+ai-pipe config set openai sk-your-api-key
+ai-pipe config show
 ```
 
 ## AI SDK generation settings
