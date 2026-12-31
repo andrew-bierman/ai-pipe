@@ -16,11 +16,13 @@
 - Shared Beads issue tracking setup (`f02af66`)
 - Destination generation defaults in chat (#121, v1.1.10)
 - Apple Intelligence and opt-in MCP agent loops (#120, v1.1.11)
+- Decompose `src/index.ts` CLI monolith into focused `src/` modules and standardize error handling with typed `CliError` (#155)
+- `--verbose` config/provider diagnostics
+- Consistent `--help` for all subcommands (`init`, `models`, `config`, `session`, `cache`)
+- `docs/architecture.md` documenting module boundaries, lifecycle, and security invariants
 
 ## Backlog 📋
 - Enforce `bun run lint:check` (Biome) in CI (`.github/workflows/ci.yml`)
-- Decompose `src/index.ts` CLI monolith into focused `src/` modules
-- Standardize error handling (`process.exit(1)` -> typed thrown errors) and add `--verbose` config diagnostics
 - Generate/sync shell completions (`src/completions.ts`) from Citty/Zod CLI metadata
 - Verify and document `v1.1.x` go-live release and distribution checklist
 
