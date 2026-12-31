@@ -28,6 +28,7 @@ import {
   runDiff,
 } from "./diff.ts";
 import { loadEnvFile } from "./env-file.ts";
+import { reportCliError } from "./errors.ts";
 import {
   type AnySource,
   buildJsonOutput,
@@ -118,6 +119,14 @@ import { sanitizeForTerminal } from "./terminal.ts";
 import { buildStaticTools, loadToolsConfig } from "./tools.ts";
 import { checkForUpdates } from "./update.ts";
 
+export {
+  CliError,
+  type CliErrorCode,
+  formatCliError,
+  isCliError,
+  reportCliError,
+  toCliError,
+} from "./errors.ts";
 export {
   type AnySource,
   type BuildPromptOptions,
@@ -670,7 +679,12 @@ async function runAction(
 
   // Handle info flags first
   if (opts.providers) {
-    const config = await loadCliConfig(opts.config);
+    let config: Config;
+    try {
+      config = await loadCliConfig(opts.config);
+    } catch (err: unknown) {
+      reportCliError(err);
+    }
     injectApiKeys(config);
     printProviders(config.customProviders);
     return;
@@ -744,7 +758,12 @@ async function runAction(
     }
   }
 
-  const config = await loadCliConfig(opts.config);
+  let config: Config;
+  try {
+    config = await loadCliConfig(opts.config);
+  } catch (err: unknown) {
+    reportCliError(err);
+  }
 
   const apiKeyEnvVars = injectApiKeys(config);
 
@@ -1357,7 +1376,11 @@ export const mainCommand = defineCommand({
       return;
     }
     if (firstArg === "config") {
-      await handleConfigCommand(promptArgs.slice(1), args.config);
+      try {
+        await handleConfigCommand(promptArgs.slice(1), args.config);
+      } catch (err: unknown) {
+        reportCliError(err);
+      }
       return;
     }
     if (firstArg === "session") {
@@ -1399,8 +1422,7 @@ export const mainCommand = defineCommand({
           : await listModels(provider, config);
         if (models.length > 0) process.stdout.write(`${models.join("\n")}\n`);
       } catch (err: unknown) {
-        console.error(`Error: ${formatError(err)}`);
-        process.exit(1);
+        reportCliError(err);
       }
       return;
     }
@@ -1503,6 +1525,13 @@ if (import.meta.main) {
   ) {
     handleSessionCommand(["--help"]);
     // handleSessionCommand calls process.exit(0)
+  }
+  if (
+    argv[0] === "config" &&
+    (argv.includes("--help") || argv.includes("-h"))
+  ) {
+    await handleConfigCommand(["--help"]);
+    process.exit(0);
   }
 
   runMain(mainCommand, {

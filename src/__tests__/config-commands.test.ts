@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { loadConfig } from "../config.ts";
 import {
+  CONFIG_USAGE,
   configReset,
   configSet,
   getApiKeysPath,
@@ -14,6 +15,7 @@ import {
   maskApiKey,
 } from "../config-commands.ts";
 import { withDirectoryLock } from "../directory-lock.ts";
+import { CliError } from "../errors.ts";
 
 const tmpDir = tmpdir();
 const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -248,5 +250,65 @@ describe("path helpers", () => {
     const configDir = getConfigPath().replace("/config.json", "");
     const apiKeysDir = getApiKeysPath().replace("/apiKeys.json", "");
     expect(configDir).toBe(apiKeysDir);
+  });
+});
+
+// ── handleConfigCommand errors ──────────────────────────────────────────
+
+describe("handleConfigCommand errors", () => {
+  test("throws a usage CliError for a missing command", async () => {
+    const err = await handleConfigCommand([]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CliError);
+    expect((err as CliError).code).toBe("usage");
+    expect((err as CliError).message).toBe(CONFIG_USAGE);
+  });
+
+  test("throws a usage CliError for an unknown command", async () => {
+    const err = await handleConfigCommand(["bogus"]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CliError);
+    expect((err as CliError).code).toBe("usage");
+  });
+
+  test("throws a usage CliError when config set lacks a key or value", async () => {
+    for (const args of [["set"], ["set", "model"]]) {
+      const err = await handleConfigCommand(args).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).code).toBe("usage");
+      expect((err as CliError).message).toContain(
+        "Usage: ai-pipe config set <key> <value>",
+      );
+    }
+  });
+
+  test("throws a usage CliError for extra config set values", async () => {
+    const err = await handleConfigCommand(["set", "model", "a", "b"]).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(CliError);
+    expect((err as CliError).message).toContain("takes one value");
+  });
+
+  test("--help prints the config usage and does not throw", async () => {
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await handleConfigCommand(["--help"]);
+      expect(log).toHaveBeenCalledWith(CONFIG_USAGE);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("propagates config errors as CliError from a corrupt file", async () => {
+    const dir = makeTmpDir();
+    try {
+      await Bun.write(getConfigPath(dir), "{not json");
+      const err = await handleConfigCommand(["show"], dir).catch(
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).code).toBe("config");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -11,6 +11,7 @@ import {
 } from "./config.ts";
 import { APP } from "./constants.ts";
 import { parseModelString } from "./cost.ts";
+import { CliError } from "./errors.ts";
 import { formatError } from "./execute.ts";
 import { OutputFormatSchema } from "./formats.ts";
 import { SLICING_FLAGS } from "./media.ts";
@@ -165,7 +166,8 @@ export function resolveSamplingOptions(
 }
 
 /**
- * Load the CLI configuration from disk, exiting with status 1 on error.
+ * Load the CLI configuration from disk, throwing a `CliError` on error
+ * instead of exiting, so callers can funnel failures through one boundary.
  *
  * @param configDir - Optional config directory override.
  * @returns The loaded configuration object.
@@ -174,8 +176,7 @@ export async function loadCliConfig(configDir?: string): Promise<Config> {
   try {
     return await loadConfig(configDir);
   } catch (err: unknown) {
-    console.error(`Error: ${formatError(err)}`);
-    process.exit(1);
+    throw new CliError(formatError(err), { code: "config", cause: err });
   }
 }
 

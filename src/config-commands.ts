@@ -7,6 +7,7 @@ import { writeFileAtomic } from "./atomic-write.ts";
 import { ConfigSchema, parseJsonText, validateConfigData } from "./config.ts";
 import { APP } from "./constants.ts";
 import { withDirectoryLock } from "./directory-lock.ts";
+import { CliError } from "./errors.ts";
 import {
   acceptsConfigApiKey,
   getProviderApiKeyEnvVars,
@@ -38,11 +39,23 @@ async function readJsonFile(path: string): Promise<Record<string, unknown>> {
     content = await file.text();
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Could not read config file ${path}: ${message}`);
+    throw new CliError(`Could not read config file ${path}: ${message}`, {
+      code: "config",
+    });
   }
-  const parsed = parseJsonText(path, content);
+  let parsed: unknown;
+  try {
+    parsed = parseJsonText(path, content);
+  } catch (err) {
+    throw new CliError(err instanceof Error ? err.message : String(err), {
+      code: "config",
+      cause: err,
+    });
+  }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error(`Invalid config file ${path}: expected a JSON object`);
+    throw new CliError(`Invalid config file ${path}: expected a JSON object`, {
+      code: "config",
+    });
   }
   return parsed as Record<string, unknown>;
 }
@@ -56,10 +69,10 @@ async function readJsonFile(path: string): Promise<Record<string, unknown>> {
 function ensureConfigDir(configDir: string): void {
   if (configDir !== CONFIG_DIR) return;
   if (!HOME_DIR) {
-    console.error(
-      "Error: HOME or USERPROFILE environment variable is not set.",
-    );
-    process.exit(1);
+    throw new CliError("HOME or USERPROFILE environment variable is not set.", {
+      code: "config",
+      hint: "Set HOME (or USERPROFILE on Windows) before running ai-pipe.",
+    });
   }
   mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
   // Ensure permissions even if directory already existed
@@ -436,8 +449,33 @@ export function getApiKeysPath(configDir: string = CONFIG_DIR): string {
   return join(configDir, APP.apiKeysFile);
 }
 
+export const CONFIG_USAGE = `Usage: ai-pipe config <command>
+
+Commands:
+  set <key> <value>  Set a config value
+  show               Show current config
+  reset              Reset config to defaults
+  path               Print config directory path
+
+Examples:
+  ai-pipe config set model anthropic/claude-sonnet-4-5
+  ai-pipe config set temperature 0.7
+  ai-pipe config set openai sk-your-api-key
+  ai-pipe config show
+  ai-pipe config path`;
+
+const CONFIG_SET_USAGE = `Usage: ai-pipe config set <key> <value>
+
+Examples:
+  ai-pipe config set model anthropic/claude-sonnet-4-5
+  ai-pipe config set temperature 0.7
+  ai-pipe config set providers.anthropic.temperature 0.5
+  ai-pipe config set openai sk-your-api-key`;
+
 /**
- * Handle config subcommands from CLI args.
+ * Handle config subcommands from CLI args. Throws `CliError` for usage
+ * errors instead of exiting, so the caller can funnel every failure
+ * through one error boundary.
  *
  * @param args - The positional arguments after "config" (e.g., ["set", "model", "openai/gpt-4o"]).
  * @param configDir - Config directory from --config. Defaults to `~/.ai-pipe/`.
@@ -448,42 +486,43 @@ export async function handleConfigCommand(
 ): Promise<void> {
   const subcommand = args[0];
 
-  try {
-    switch (subcommand) {
-      case "set": {
-        const key = args[1];
-        const value = args[2];
-        if (!key || !value) {
-          console.error(
-            "Usage: ai-pipe config set <key> <value>\n\nExamples:\n  ai-pipe config set model anthropic/claude-sonnet-4-5\n  ai-pipe config set temperature 0.7\n  ai-pipe config set providers.anthropic.temperature 0.5\n  ai-pipe config set openai sk-your-api-key",
-          );
-          process.exit(1);
-        }
-        if (args.length > 3) {
-          throw new Error(
-            `config set takes one value, but got ${args.length - 2}. Quote a value that contains spaces.`,
-          );
-        }
-        await configSet(key, value, configDir);
-        break;
+  if (subcommand === "--help" || subcommand === "-h") {
+    console.log(CONFIG_USAGE);
+    return;
+  }
+
+  switch (subcommand) {
+    case "set": {
+      const key = args[1];
+      const value = args[2];
+      if (!key || !value) {
+        throw new CliError(CONFIG_SET_USAGE, {
+          code: "usage",
+          hint: 'Run "ai-pipe config --help" for all commands.',
+        });
       }
-      case "show":
-        await configShow(configDir);
-        break;
-      case "reset":
-        await configReset(false, configDir);
-        break;
-      case "path":
-        configPath(configDir);
-        break;
-      default:
-        console.error(
-          "Usage: ai-pipe config <command>\n\nCommands:\n  set <key> <value>  Set a config value\n  show               Show current config\n  reset              Reset config to defaults\n  path               Print config directory path\n\nExamples:\n  ai-pipe config set model anthropic/claude-sonnet-4-5\n  ai-pipe config set temperature 0.7\n  ai-pipe config set openai sk-your-api-key\n  ai-pipe config show\n  ai-pipe config path",
+      if (args.length > 3) {
+        throw new CliError(
+          `config set takes one value, but got ${args.length - 2}. Quote a value that contains spaces.`,
+          { code: "usage" },
         );
-        process.exit(1);
+      }
+      await configSet(key, value, configDir);
+      break;
     }
-  } catch (err) {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
+    case "show":
+      await configShow(configDir);
+      break;
+    case "reset":
+      await configReset(false, configDir);
+      break;
+    case "path":
+      configPath(configDir);
+      break;
+    default:
+      throw new CliError(CONFIG_USAGE, {
+        code: "usage",
+        hint: 'Run "ai-pipe config --help" for all commands.',
+      });
   }
 }
